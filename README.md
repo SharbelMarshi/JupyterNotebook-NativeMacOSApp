@@ -33,15 +33,13 @@ The debugger needs ipykernel 6 or later.
 
 ## Installation
 
-Open `Jupyter Notebook.dmg` and drag the app to the Applications folder.
+Download `Jupyter Notebook.dmg` from the [Releases](https://github.com/SharbelMarshi/JupyterNotebook-NativeMacOSApp/releases) page, open it and drag the app to the Applications folder.
 
 The build is signed for local use and is not notarized. When the disk image has been downloaded or received over AirDrop, macOS blocks the first launch; allow it under System Settings > Privacy & Security > Open Anyway.
 
-## Building from source
+## Source code
 
-Open `JupyterNotebook.xcodeproj` in Xcode and choose Run. Xcode downloads two Swift packages on the first build, [SwiftMath](https://github.com/mgriebling/SwiftMath) and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
-
-The scheme builds the Release configuration, and each Release build writes a new `Jupyter Notebook.dmg` to the project folder.
+This repository holds the Swift source of the app. The Xcode project file is not included; builds are published as a disk image on the Releases page. The app depends on two Swift packages, [SwiftMath](https://github.com/mgriebling/SwiftMath) and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
 
 ## Keyboard shortcuts
 
