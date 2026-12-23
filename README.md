@@ -4,6 +4,7 @@ A native macOS application for working with Jupyter notebooks, written in Swift 
 
 Kernels come from a regular Jupyter server that the app starts in the background. Existing Python environments, packages and kernels are used as they are, and notebooks stay ordinary `.ipynb` files that open anywhere else.
 
+![Preview1](Assets/View1.png)
 ## Features
 
 - Code, Markdown and raw cells, with the usual Jupyter command and edit modes and their shortcuts
@@ -20,6 +21,7 @@ Kernels come from a regular Jupyter server that the app starts in the background
 - Quick Look preview of notebooks in Finder
 - Checkpoints and autosave
 
+![Preview2](Assets/View2.png)
 ## Requirements
 
 - macOS 13 or later
@@ -36,10 +38,6 @@ The debugger needs ipykernel 6 or later.
 Download `Jupyter Notebook.dmg` from the [Releases](https://github.com/SharbelMarshi/JupyterNotebook-NativeMacOSApp/releases) page, open it and drag the app to the Applications folder.
 
 The build is signed for local use and is not notarized. When the disk image has been downloaded or received over AirDrop, macOS blocks the first launch; allow it under System Settings > Privacy & Security > Open Anyway.
-
-## Source code
-
-This repository holds the Swift source of the app. The Xcode project file is not included; builds are published as a disk image on the Releases page. The app depends on two Swift packages, [SwiftMath](https://github.com/mgriebling/SwiftMath) and [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
 
 ## Keyboard shortcuts
 
@@ -62,15 +60,4 @@ This repository holds the Swift source of the app. The Xcode project file is not
 - HTML and JavaScript outputs (pandas tables, Plotly figures) are also shown in a web view.
 - JupyterLab extensions are not supported. They are plug-ins for the JupyterLab web front end, which this app does not contain. Jupyter server extensions and additional kernels work as usual.
 
-## Project structure
-
-| Folder | Contents |
-| --- | --- |
-| `Sources/Core` | Notebook file format, Markdown and HTML parsing, text direction, kernel messages. No UI code. |
-| `Sources/Markdown` | Markdown and math rendering |
-| `Sources/Notebook` | Notebook document, cell editor, output views |
-| `Sources/Server` | Starting Jupyter and talking to kernels |
-| `Sources/Browser` | File browser |
-| `Sources/Tools` | Debugger, terminal, export, find and outline, CSV viewer |
-| `QuickLook` | Finder preview extension |
-| `Resources` | App icon, assets and the bundled widget code |
+![Preview3](Assets/View3.png)
