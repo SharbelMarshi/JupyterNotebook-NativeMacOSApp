@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>/*CSS*/</style>
+<style>
+html, body { margin: 0; padding: 0; background: transparent; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  font-size: 13px;
+  color: var(--jp-ui-font-color1);
+  padding: 8px 4px 8px 4px;
+  overflow: hidden;
+}
+:root {
+  --jp-ui-font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  --jp-code-font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  --jp-brand-color1: #0a84ff;
+  --jp-brand-color2: #5aa9ff;
+}
+:root.dark {
+  color-scheme: dark;
+  --jp-layout-color0: #1e1e1e;
+  --jp-layout-color1: #1f1f22;
+  --jp-layout-color2: #3a3a3e;
+  --jp-layout-color3: #55555a;
+  --jp-layout-color4: #77777d;
+  --jp-inverse-layout-color0: #ffffff;
+  --jp-inverse-layout-color1: #ffffff;
+  --jp-inverse-layout-color2: rgba(255, 255, 255, 0.87);
+  --jp-inverse-layout-color3: rgba(255, 255, 255, 0.7);
+  --jp-inverse-layout-color4: rgba(255, 255, 255, 0.5);
+  --jp-ui-font-color0: rgba(255, 255, 255, 1);
+  --jp-ui-font-color1: rgba(255, 255, 255, 0.87);
+  --jp-ui-font-color2: rgba(255, 255, 255, 0.6);
+  --jp-ui-font-color3: rgba(255, 255, 255, 0.38);
+  --jp-ui-inverse-font-color0: rgba(0, 0, 0, 1);
+  --jp-ui-inverse-font-color1: rgba(0, 0, 0, 0.87);
+  --jp-content-font-color0: rgba(255, 255, 255, 1);
+  --jp-content-font-color1: rgba(255, 255, 255, 0.87);
+  --jp-content-font-color2: rgba(255, 255, 255, 0.6);
+  --jp-content-font-color3: rgba(255, 255, 255, 0.38);
+  --jp-border-color0: #6a6a70;
+  --jp-border-color1: #55555a;
+  --jp-border-color2: #444448;
+  --jp-border-color3: #333336;
+  --jp-input-background: #2a2a2e;
+  --jp-input-active-background: #2a2a2e;
+  --jp-input-border-color: #55555a;
+  --jp-rendermime-error-background: rgba(255, 80, 80, 0.18);
+  --jp-brand-color1: #0a84ff;
+  --jp-brand-color2: #409cff;
+}
+#widget { min-height: 20px; }
+.native-widget-note { color: var(--jp-ui-font-color2); font-size: 12px; padding: 4px 2px; }
+.native-widget-error { color: #d9534f; font-size: 12px; padding: 4px 2px; }
+.jupyter-widgets.widget-output, .jp-OutputArea-output pre {
+  font-family: var(--jp-code-font-family);
+  font-size: 12px;
+  color: var(--jp-ui-font-color1);
+}
+.jp-OutputArea-output pre { margin: 0; white-space: pre-wrap; }
+.jp-OutputArea-output img { max-width: 100%; height: auto; }
+.jp-OutputPrompt, .jp-OutputArea-prompt { display: none; }
+/* The track of a horizontal slider sits in the middle of its row. */
+.widget-hslider .slider-container, .jupyter-widget-hslider .slider-container {
+  display: flex; flex-direction: column; justify-content: center;
+}
+</style>
+</head>
+<body>
+<div id="widget"><div class="native-widget-note">Loading the widget…</div></div>
+<script>/*JS*/</script>
+<script>
+window.JupyterNativeStart = function (options) {
+  document.documentElement.classList.toggle('dark', !!options.dark);
+  window.JupyterNativeDebug = window.JupyterNativeWidgets;
+  return window.JupyterNativeWidgets.start(options);
+};
+window.JupyterNativeTheme = function (dark) {
+  document.documentElement.classList.toggle('dark', !!dark);
+};
+</script>
+</body>
+</html>

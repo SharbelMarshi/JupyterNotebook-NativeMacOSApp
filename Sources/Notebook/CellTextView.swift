@@ -1,0 +1,876 @@
+import AppKit
+import SwiftUI
+
+/// The text editor of a cell: code with syntax colours, or Markdown source in
+/// which every paragraph takes the direction of its own text.
+final class CellTextView: NSTextView {
+    weak var cell: CellModel?
+    weak var document: NotebookDocument?
+    var language = "python"
+    var showsLineNumbers = false
+    var onTextChange: ((String) -> Void)?
+    var onFocus: (() -> Void)?
+
+    /// The suggestion drawn in grey after the cursor. Tab accepts it.
+    private var ghostMatches: [String] = []
+    private var ghostIndex = 0
+    private var ghostLocation = -1
+    private var completionStart = 0
+    private var completionToken = 0
+    private var completionTimer: Timer?
+    private var inspectPopover: NSPopover?
+    private var lastHighlighted: String?
+    private var lastStyleKey = ""
+    /// Called with the height the text needs, whenever that height changes.
+    var onHeightChange: ((CGFloat) -> Void)?
+    private var lastReportedHeight: CGFloat = -1
+    private var heightReportPending = false
+
+    var isMarkdown: Bool { language == "markdown" }
+    private var isCode: Bool { !isMarkdown && language != "text" }
+
+    /// The space on the left for line numbers and breakpoints.
+    private var gutter: CGFloat {
+        guard isCode, showsLineNumbers || (document?.showDebugger ?? false) else { return 0 }
+        return 34
+    }
+
+    static func make() -> CellTextView {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 2
+        layout.addTextContainer(container)
+        let view = CellTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 24), textContainer: container)
+        view.isRichText = false
+        view.allowsUndo = true
+        view.drawsBackground = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.isAutomaticSpellingCorrectionEnabled = false
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isContinuousSpellCheckingEnabled = false
+        view.isGrammarCheckingEnabled = false
+        view.smartInsertDeleteEnabled = false
+        view.textContainerInset = NSSize(width: 6, height: 7)
+        // The height is set from outside (see CodeEditor), never by the view itself.
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.minSize = NSSize(width: 0, height: 0)
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.insertionPointColor = .labelColor
+        return view
+    }
+
+    // MARK: Size
+
+    /// The height the text needs at the current width.
+    func fittingHeight() -> CGFloat {
+        guard let container = textContainer, let layout = layoutManager else { return 24 }
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container).height
+        let lineHeight = layout.defaultLineHeight(for: font ?? NSFont.systemFont(ofSize: 13))
+        return ceil(max(used, lineHeight) + textContainerInset.height * 2)
+    }
+
+    /// Report the needed height on the next turn of the run loop. Layout is
+    /// never asked for while the text is being changed.
+    func scheduleHeightReport() {
+        guard onHeightChange != nil, !heightReportPending else { return }
+        heightReportPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.heightReportPending = false
+            let height = self.fittingHeight()
+            if abs(height - self.lastReportedHeight) > 0.5 {
+                self.lastReportedHeight = height
+                self.onHeightChange?(height)
+            }
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        super.setFrameSize(newSize)
+        if widthChanged { scheduleHeightReport() }
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        onTextChange?(string)
+        highlight()
+        scheduleHeightReport()
+        scheduleAutomaticCompletion()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        highlight(force: true)
+    }
+
+    // MARK: Text and style
+
+    func setText(_ text: String) {
+        guard text != string else { return }
+        let selected = selectedRange()
+        string = text
+        let length = (text as NSString).length
+        setSelectedRange(NSRange(location: min(selected.location, length), length: 0))
+        highlight(force: true)
+        scheduleHeightReport()
+    }
+
+    func applyPendingSelection() {
+        guard let cell, let range = cell.pendingSelection else { return }
+        cell.pendingSelection = nil
+        let length = (string as NSString).length
+        guard range.location <= length else { return }
+        let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
+        window?.makeFirstResponder(self)
+        setSelectedRange(clamped)
+        scrollRangeToVisible(clamped)
+        if clamped.length > 0 { showFindIndicator(for: clamped) }
+    }
+
+    func configure(language: String, font: NSFont, lineNumbers: Bool) {
+        let key = "\(language)|\(font.pointSize)|\(lineNumbers)|\(gutter)"
+        self.language = language
+        self.showsLineNumbers = lineNumbers
+        self.font = font
+        if key != lastStyleKey {
+            lastStyleKey = key
+            highlight(force: true)
+            scheduleHeightReport()
+            needsDisplay = true
+        }
+    }
+
+    func highlight(force: Bool = false) {
+        guard let storage = textStorage else { return }
+        let text = string
+        if !force, text == lastHighlighted { return }
+        lastHighlighted = text
+        let full = NSRange(location: 0, length: storage.length)
+        let baseFont = font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2
+        if isMarkdown {
+            // Each paragraph follows its own text: Hebrew right to left, English left to right.
+            paragraph.baseWritingDirection = .natural
+            paragraph.alignment = .natural
+        } else {
+            paragraph.baseWritingDirection = .leftToRight
+            paragraph.alignment = .left
+            paragraph.firstLineHeadIndent = gutter
+            paragraph.headIndent = gutter
+        }
+
+        storage.beginEditing()
+        storage.setAttributes([.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph],
+                              range: full)
+        if storage.length < 60_000 {
+            let tokens = isMarkdown ? Highlighter.markdownTokens(text)
+                : (language == "text" ? [] : Highlighter.tokens(code: text, language: language))
+            let bold = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+            let italic = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+            // Formulas and code stay left to right inside right-to-left text.
+            let leftToRight = [NSNumber(value: NSWritingDirection.leftToRight.rawValue
+                                            | NSWritingDirectionFormatType.embedding.rawValue)]
+            for token in tokens {
+                let range = NSRange(location: token.location, length: token.length)
+                guard NSMaxRange(range) <= storage.length else { continue }
+                if let color = Palette.color(for: token.kind) {
+                    storage.addAttribute(.foregroundColor, value: color, range: range)
+                }
+                switch token.kind {
+                case .heading, .strong: storage.addAttribute(.font, value: bold, range: range)
+                case .emphasis: storage.addAttribute(.font, value: italic, range: range)
+                case .math, .code:
+                    if isMarkdown { storage.addAttribute(.writingDirection, value: leftToRight, range: range) }
+                case .string, .comment:
+                    // Hebrew inside a string or a comment must not reorder the code around it.
+                    storage.addAttribute(.writingDirection, value: leftToRight, range: range)
+                default: break
+                }
+            }
+        }
+        if isMarkdown { applyLineDirections(to: storage, text: text) }
+        storage.endEditing()
+        typingAttributes = [.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
+    }
+
+    /// Give every line of Markdown source the direction of its own text.
+    /// Formulas and code do not count: a Hebrew line that opens with `$x$` is
+    /// still a Hebrew line.
+    private func applyLineDirections(to storage: NSTextStorage, text: String) {
+        let rightToLeft = NSMutableParagraphStyle()
+        rightToLeft.lineSpacing = 2
+        rightToLeft.baseWritingDirection = .rightToLeft
+        rightToLeft.alignment = .right
+        let leftToRight = NSMutableParagraphStyle()
+        leftToRight.lineSpacing = 2
+        leftToRight.baseWritingDirection = .leftToRight
+        leftToRight.alignment = .left
+
+        let ns = text as NSString
+        var index = 0
+        var inFence = false
+        var inMath = false
+        var previous = TextDirection.leftToRight
+        while index < ns.length {
+            let range = ns.lineRange(for: NSRange(location: index, length: 0))
+            let line = ns.substring(with: range).trimmingCharacters(in: .newlines)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            var direction = TextDirection.leftToRight
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence.toggle()
+            } else if inFence {
+                direction = .leftToRight
+            } else if trimmed.hasPrefix("$$") {
+                if !trimmed.dropFirst(2).contains("$$") { inMath.toggle() }
+            } else if inMath {
+                if trimmed.hasSuffix("$$") { inMath = false }
+            } else if trimmed.isEmpty {
+                previous = .leftToRight
+            } else {
+                let own = TextDirection.detect(MarkdownInline.plainText(MarkdownInline.parse(line), forDirection: true))
+                direction = own == .neutral ? previous : own
+                previous = direction
+            }
+            storage.addAttribute(.paragraphStyle, value: direction == .rightToLeft ? rightToLeft : leftToRight, range: range)
+            index = NSMaxRange(range)
+        }
+    }
+
+    // MARK: Focus
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocus?() }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        dismissCompletion()
+        return super.resignFirstResponder()
+    }
+
+    // MARK: Keys
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command, event.charactersIgnoringModifiers == "/" {
+            toggleComment()
+            return true
+        }
+        if flags == .command, event.keyCode == 36, let document {
+            document.runSelected(advance: false)
+            return true
+        }
+        if flags == [.command, .shift], event.charactersIgnoringModifiers == "-" || event.charactersIgnoringModifiers == "_",
+           let document {
+            document.splitActive()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let shift = flags.contains(.shift)
+        let control = flags.contains(.control)
+        let option = flags.contains(.option)
+        let command = flags.contains(.command)
+        let plain = !shift && !control && !option && !command
+        let selection = selectedRange()
+        let text = string as NSString
+
+        if ghostSuffix != nil {
+            switch event.keyCode {
+            case 48 where plain: acceptGhost(); return
+            case 53: dismissCompletion(); return
+            case 30 where option && !command && !control: cycleGhost(1); return
+            case 33 where option && !command && !control: cycleGhost(-1); return
+            default: break
+            }
+        }
+
+        switch event.keyCode {
+        case 36, 76:
+            if let document {
+                if shift { document.runSelected(advance: true); return }
+                if control || command { document.runSelected(advance: false); return }
+                if option { document.runSelected(advance: false, insertBelow: true); return }
+            }
+            if plain { insertNewlineKeepingIndent(); return }
+        case 53:
+            if let document {
+                document.enterCommandMode()
+                return
+            }
+        case 48:
+            if shift {
+                if selection.length > 0 { shiftLines(indent: false) } else if document != nil, isCode { requestInspect() }
+                else { shiftLines(indent: false) }
+                return
+            }
+            if selection.length > 0, text.substring(with: selection).contains("\n") {
+                shiftLines(indent: true)
+                return
+            }
+            if document?.kernel != nil, isCode, selection.location > 0 {
+                let before = text.character(at: selection.location - 1)
+                let scalar = Unicode.Scalar(before)
+                if let scalar, CharacterSet.alphanumerics.contains(scalar) || before == 46 || before == 95 {
+                    requestCompletion(asked: true)
+                    return
+                }
+            }
+            insertText("    ", replacementRange: selection)
+            return
+        case 126 where plain && selection.length == 0 && document != nil:
+            if text.lineRange(for: NSRange(location: selection.location, length: 0)).location == 0, let cell {
+                document?.focusNeighbour(of: cell, delta: -1)
+                return
+            }
+        case 125 where plain && selection.length == 0 && document != nil:
+            let rest = NSRange(location: selection.location, length: text.length - selection.location)
+            let lastLine = text.range(of: "\n", options: [], range: rest).location == NSNotFound
+            if lastLine, let cell {
+                document?.focusNeighbour(of: cell, delta: 1)
+                return
+            }
+        case 51 where plain && selection.length == 0 && isCode:
+            let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
+            let before = text.substring(with: NSRange(location: line.location, length: selection.location - line.location))
+            if !before.isEmpty, before.allSatisfy({ $0 == " " }), before.count % 4 == 0 {
+                insertText("", replacementRange: NSRange(location: selection.location - 4, length: 4))
+                return
+            }
+        default:
+            break
+        }
+        super.keyDown(with: event)
+    }
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        guard AppSettings.shared.autoCloseBrackets, isCode, let typed = insertString as? String, typed.count == 1,
+              selectedRange().length == 0 else {
+            super.insertText(insertString, replacementRange: replacementRange)
+            return
+        }
+        let text = string as NSString
+        let location = selectedRange().location
+        let next: String = location < text.length ? text.substring(with: NSRange(location: location, length: 1)) : ""
+        let pairs = ["(": ")", "[": "]", "{": "}"]
+        if let close = pairs[typed], next.isEmpty || next == "\n" || next == " " || next == ")" || next == "]" || next == "}" {
+            super.insertText(typed + close, replacementRange: replacementRange)
+            setSelectedRange(NSRange(location: location + 1, length: 0))
+            return
+        }
+        if [")", "]", "}"].contains(typed), next == typed {
+            setSelectedRange(NSRange(location: location + 1, length: 0))
+            return
+        }
+        super.insertText(insertString, replacementRange: replacementRange)
+    }
+
+    private func insertNewlineKeepingIndent() {
+        let text = string as NSString
+        let selection = selectedRange()
+        let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
+        let head = text.substring(with: NSRange(location: line.location, length: selection.location - line.location))
+        var indent = String(head.prefix(while: { $0 == " " || $0 == "\t" }))
+        if isCode, head.trimmingCharacters(in: .whitespaces).hasSuffix(":") { indent += "    " }
+        if isMarkdown {
+            // Continue a list with the same marker.
+            let trimmed = head.drop(while: { $0 == " " })
+            if let marker = MarkdownParser.listMarker(head), trimmed.count > marker.content - marker.indent {
+                if marker.ordered {
+                    indent += "\(marker.number + 1). "
+                } else {
+                    indent += String(trimmed.prefix(1)) + " "
+                }
+            }
+        }
+        insertText("\n" + indent, replacementRange: selection)
+    }
+
+    private func selectedLineRange() -> NSRange {
+        (string as NSString).lineRange(for: selectedRange())
+    }
+
+    private func shiftLines(indent: Bool) {
+        let text = string as NSString
+        let range = selectedLineRange()
+        let lines = text.substring(with: range).components(separatedBy: "\n")
+        var changed: [String] = []
+        for (i, line) in lines.enumerated() {
+            if i == lines.count - 1, line.isEmpty, lines.count > 1 { changed.append(line); continue }
+            if indent {
+                changed.append("    " + line)
+            } else {
+                var removed = 0
+                var rest = Substring(line)
+                while removed < 4, rest.hasPrefix(" ") { rest = rest.dropFirst(); removed += 1 }
+                changed.append(String(rest))
+            }
+        }
+        let replacement = changed.joined(separator: "\n")
+        if shouldChangeText(in: range, replacementString: replacement) {
+            replaceCharacters(in: range, with: replacement)
+            didChangeText()
+            setSelectedRange(NSRange(location: range.location, length: (replacement as NSString).length))
+        }
+    }
+
+    private func toggleComment() {
+        guard isCode else { return }
+        let marker = LanguageSyntax.named(language).lineComments.first ?? "#"
+        let text = string as NSString
+        let range = selectedLineRange()
+        var lines = text.substring(with: range).components(separatedBy: "\n")
+        let trailingEmpty = lines.count > 1 && lines.last == ""
+        if trailingEmpty { lines.removeLast() }
+        let content = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let allCommented = !content.isEmpty && content.allSatisfy { $0.trimmingCharacters(in: .whitespaces).hasPrefix(marker) }
+        let changed: [String] = lines.map { line in
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { return line }
+            let lead = String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+            var body = String(line.dropFirst(lead.count))
+            if allCommented {
+                body = String(body.dropFirst(marker.count))
+                if body.hasPrefix(" ") { body.removeFirst() }
+            } else {
+                body = marker + " " + body
+            }
+            return lead + body
+        }
+        let replacement = changed.joined(separator: "\n") + (trailingEmpty ? "\n" : "")
+        if shouldChangeText(in: range, replacementString: replacement) {
+            replaceCharacters(in: range, with: replacement)
+            didChangeText()
+            setSelectedRange(NSRange(location: range.location, length: (replacement as NSString).length))
+        }
+    }
+
+    // MARK: Completion and help from the kernel
+
+    /// Kernels count the cursor in Unicode characters, text views in UTF-16 units.
+    private func scalarOffset(utf16 location: Int) -> Int {
+        (string as NSString).substring(to: min(location, (string as NSString).length)).unicodeScalars.count
+    }
+
+    private func utf16Offset(scalars count: Int) -> Int {
+        var offset = 0
+        for (i, scalar) in string.unicodeScalars.enumerated() {
+            if i >= count { break }
+            offset += scalar.utf16.count
+        }
+        return offset
+    }
+
+    /// The part of the suggestion that is not typed yet, while it still fits the cursor.
+    private var ghostSuffix: String? {
+        guard ghostIndex < ghostMatches.count, window?.firstResponder === self else { return nil }
+        let selection = selectedRange()
+        let text = string as NSString
+        guard selection.length == 0, selection.location == ghostLocation, completionStart <= selection.location,
+              selection.location <= text.length else { return nil }
+        let typed = text.substring(with: NSRange(location: completionStart, length: selection.location - completionStart))
+        let match = ghostMatches[ghostIndex]
+        guard match.count > typed.count, match.lowercased().hasPrefix(typed.lowercased()) else { return nil }
+        return String(match.dropFirst(typed.count))
+    }
+
+    /// A suggestion is only drawn where it pushes nothing but closing brackets aside.
+    private func lineAllowsGhost(at location: Int) -> Bool {
+        let text = string as NSString
+        guard location <= text.length else { return false }
+        let line = text.lineRange(for: NSRange(location: location, length: 0))
+        let rest = text.substring(with: NSRange(location: location, length: NSMaxRange(line) - location))
+        return rest.allSatisfy { " \t\n\r)]}:,\"'".contains($0) }
+    }
+
+    /// While typing a name, ask the kernel for a suggestion after a short pause.
+    private func scheduleAutomaticCompletion() {
+        completionTimer?.invalidate()
+        guard AppSettings.shared.autoComplete, isCode, document?.kernel != nil, window?.firstResponder === self else {
+            clearGhost()
+            return
+        }
+        let text = string as NSString
+        let selection = selectedRange()
+        guard selection.length == 0, selection.location > 0, selection.location <= text.length,
+              lineAllowsGhost(at: selection.location) else {
+            clearGhost()
+            return
+        }
+        // The name being typed: letters, digits, _ and dots before the cursor.
+        var start = selection.location
+        while start > 0 {
+            let unit = text.character(at: start - 1)
+            let isWord = (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122)
+                || unit == 95 || unit == 46 || unit > 127
+            if !isWord { break }
+            start -= 1
+        }
+        let word = text.substring(with: NSRange(location: start, length: selection.location - start))
+        let afterDot = word.hasSuffix(".") && word.count > 1
+        let lastPart = word.split(separator: ".", omittingEmptySubsequences: false).last ?? ""
+        let startsWithDigit = word.first.map { $0.isNumber } ?? true
+        guard !startsWithDigit, afterDot || lastPart.count >= 2 else {
+            clearGhost()
+            return
+        }
+        // Typing on along the suggestion keeps it on screen instead of blinking.
+        if ghostIndex < ghostMatches.count, completionStart <= selection.location {
+            let typed = text.substring(with: NSRange(location: completionStart, length: selection.location - completionStart))
+            let current = ghostMatches[ghostIndex]
+            let fitting = ghostMatches.filter { $0.count > typed.count && $0.hasPrefix(typed) }
+            if let index = fitting.firstIndex(of: current) {
+                ghostMatches = fitting
+                ghostIndex = index
+                ghostLocation = selection.location
+                needsDisplay = true
+            } else {
+                clearGhost()
+            }
+        } else {
+            clearGhost()
+        }
+        completionTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.requestCompletion(asked: false) }
+        }
+    }
+
+    private func clearGhost() {
+        if !ghostMatches.isEmpty {
+            ghostMatches = []
+            needsDisplay = true
+        }
+        ghostIndex = 0
+        ghostLocation = -1
+    }
+
+    private func dismissCompletion() {
+        completionTimer?.invalidate()
+        completionToken += 1
+        clearGhost()
+    }
+
+    private func requestCompletion(asked: Bool) {
+        guard let kernel = document?.kernel else { return }
+        let location = selectedRange().location
+        completionToken += 1
+        let token = completionToken
+        let message = JupyterMessage.complete(code: string, cursor: scalarOffset(utf16: location),
+                                              session: kernel.clientSession)
+        kernel.send(message) { [weak self] reply in
+            guard let self, token == self.completionToken, self.window?.firstResponder === self,
+                  self.selectedRange().location == location, self.selectedRange().length == 0 else { return }
+            let matches = (reply.content["matches"]?.arrayValue ?? []).compactMap { $0.stringValue }
+            guard !matches.isEmpty, let start = reply.content["cursor_start"]?.intValue else {
+                self.clearGhost()
+                return
+            }
+            let from = min(self.utf16Offset(scalars: start), location)
+            let typed = (self.string as NSString).substring(with: NSRange(location: from, length: location - from))
+            if asked, matches.count == 1 {
+                self.replaceTyped(from: from, with: matches[0])
+                return
+            }
+            // Names that continue what is typed; the exact spelling first.
+            var candidates = matches.filter { $0.count > typed.count && $0.hasPrefix(typed) }
+            if candidates.isEmpty {
+                candidates = matches.filter { $0.count > typed.count && $0.lowercased().hasPrefix(typed.lowercased()) }
+            }
+            guard !candidates.isEmpty else {
+                self.clearGhost()
+                return
+            }
+            guard self.lineAllowsGhost(at: location) else {
+                // In the middle of a line there is no room for a suggestion: Tab completes as far as the names agree.
+                self.clearGhost()
+                if asked {
+                    let common = candidates.dropFirst().reduce(candidates[0]) { $0.commonPrefix(with: $1) }
+                    if common.count > typed.count { self.replaceTyped(from: from, with: common) }
+                }
+                return
+            }
+            let current = self.ghostIndex < self.ghostMatches.count ? self.ghostMatches[self.ghostIndex] : nil
+            self.completionStart = from
+            self.ghostMatches = Array(candidates.prefix(300))
+            self.ghostIndex = current.flatMap { self.ghostMatches.firstIndex(of: $0) } ?? 0
+            self.ghostLocation = location
+            self.needsDisplay = true
+        }
+    }
+
+    private func replaceTyped(from start: Int, with choice: String) {
+        let location = selectedRange().location
+        dismissCompletion()
+        insertText(choice, replacementRange: NSRange(location: min(start, location), length: location - min(start, location)))
+        // Inserting text asks for suggestions again; the accepted word needs none.
+        dismissCompletion()
+    }
+
+    private func acceptGhost() {
+        guard ghostSuffix != nil else { return }
+        replaceTyped(from: completionStart, with: ghostMatches[ghostIndex])
+    }
+
+    /// Show the next or the previous name the kernel offered.
+    private func cycleGhost(_ step: Int) {
+        guard ghostMatches.count > 1 else { return }
+        ghostIndex = (ghostIndex + step + ghostMatches.count) % ghostMatches.count
+        needsDisplay = true
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        guard !ghostMatches.isEmpty else { return }
+        // Typing moves the cursor too; look again once the edit is complete.
+        Task { @MainActor [weak self] in
+            guard let self, !self.ghostMatches.isEmpty else { return }
+            let selection = self.selectedRange()
+            if selection.length != 0 || selection.location != self.ghostLocation { self.clearGhost() }
+        }
+    }
+
+    /// Draw the suggestion in grey after the cursor, on the same line.
+    private func drawGhost() {
+        guard let suffix = ghostSuffix, let layout = layoutManager, let container = textContainer,
+              let storage = textStorage else { return }
+        let text = string as NSString
+        let location = selectedRange().location
+        guard location > 0, location <= text.length else { return }
+        let baseFont = font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let glyph = layout.glyphIndexForCharacter(at: location - 1)
+        let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let previous = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        let baseline = layout.location(forGlyphAt: glyph).y
+        let origin = textContainerOrigin
+        let x = origin.x + previous.maxX
+        let y = origin.y + fragment.minY + baseline - baseFont.ascender
+        let ghost = NSAttributedString(string: suffix, attributes: [.font: baseFont,
+                                                                    .foregroundColor: NSColor.placeholderTextColor])
+        // What follows the cursor on this line (closing brackets) moves behind the suggestion.
+        var end = NSMaxRange(text.lineRange(for: NSRange(location: location, length: 0)))
+        while end > location, text.character(at: end - 1) == 10 || text.character(at: end - 1) == 13 { end -= 1 }
+        let restRange = NSRange(location: location, length: end - location)
+        if restRange.length > 0 {
+            let glyphs = layout.glyphRange(forCharacterRange: restRange, actualCharacterRange: nil)
+            let restRect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            Palette.editorBackground.setFill()
+            NSRect(x: x, y: origin.y + fragment.minY, width: max(restRect.maxX - previous.maxX, 0) + 2,
+                   height: fragment.height).fill()
+            let rest = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: restRange))
+            rest.removeAttribute(.paragraphStyle, range: NSRange(location: 0, length: rest.length))
+            ghost.draw(at: NSPoint(x: x, y: y))
+            rest.draw(at: NSPoint(x: x + ghost.size().width, y: y))
+        } else {
+            ghost.draw(at: NSPoint(x: x, y: y))
+        }
+    }
+
+    private func requestInspect() {
+        guard let kernel = document?.kernel else { return }
+        let location = selectedRange().location
+        let message = JupyterMessage.inspect(code: string, cursor: scalarOffset(utf16: location),
+                                             session: kernel.clientSession)
+        kernel.send(message) { [weak self] reply in
+            guard let self, reply.content["found"]?.boolValue == true,
+                  let text = reply.content["data"]?["text/plain"]?.stringValue else { return }
+            self.showInspect(ANSIParser.strip(text), at: location)
+        }
+    }
+
+    private func showInspect(_ text: String, at location: Int) {
+        inspectPopover?.close()
+        guard let layout = layoutManager, let container = textContainer else { return }
+        let label = NSTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 260))
+        label.isEditable = false
+        label.drawsBackground = false
+        label.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        label.textColor = .labelColor
+        label.string = text
+        label.textContainerInset = NSSize(width: 8, height: 8)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 260))
+        scroll.documentView = label
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        label.autoresizingMask = [.width]
+        let controller = NSViewController()
+        controller.view = scroll
+        let popover = NSPopover()
+        popover.contentViewController = controller
+        popover.contentSize = NSSize(width: 520, height: 260)
+        popover.behavior = .transient
+        let glyph = layout.glyphIndexForCharacter(at: max(min(location, (string as NSString).length) - 1, 0))
+        var rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        rect.origin.x += textContainerOrigin.x
+        rect.origin.y += textContainerOrigin.y
+        popover.show(relativeTo: rect, of: self, preferredEdge: .maxY)
+        inspectPopover = popover
+    }
+
+    // MARK: Line numbers and breakpoints
+
+    private func lineRects() -> [(line: Int, rect: NSRect)] {
+        guard let layout = layoutManager, let container = textContainer else { return [] }
+        layout.ensureLayout(for: container)
+        let text = string as NSString
+        var result: [(line: Int, rect: NSRect)] = []
+        var index = 0
+        var number = 1
+        while index < text.length {
+            let range = text.lineRange(for: NSRange(location: index, length: 0))
+            let glyph = layout.glyphIndexForCharacter(at: range.location)
+            result.append((line: number, rect: layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)))
+            index = NSMaxRange(range)
+            number += 1
+        }
+        if text.length == 0 || text.character(at: text.length - 1) == 10 {
+            var extra = layout.extraLineFragmentRect
+            if extra.height == 0 {
+                extra = NSRect(x: 0, y: result.last?.rect.maxY ?? 0, width: 10,
+                               height: layout.defaultLineHeight(for: font ?? NSFont.systemFont(ofSize: 13)))
+            }
+            result.append((line: number, rect: extra))
+        }
+        return result
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawGutter()
+        super.draw(dirtyRect)
+        drawGhost()
+    }
+
+    private func drawGutter() {
+        guard gutter > 0 else { return }
+        let origin = textContainerOrigin
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: max((font?.pointSize ?? 13) - 2.5, 9), weight: .regular),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]
+        for item in lineRects() {
+            let y = origin.y + item.rect.minY
+            if cell?.debugLine == item.line {
+                Palette.currentLine.setFill()
+                NSRect(x: 0, y: y, width: bounds.width, height: item.rect.height).fill()
+            }
+            if cell?.breakpoints.contains(item.line) ?? false {
+                NSColor.systemRed.setFill()
+                NSBezierPath(ovalIn: NSRect(x: origin.x + 1, y: y + (item.rect.height - 9) / 2, width: 9, height: 9)).fill()
+            }
+            if showsLineNumbers || (document?.showDebugger ?? false) {
+                let label = "\(item.line)" as NSString
+                let size = label.size(withAttributes: attributes)
+                label.draw(at: NSPoint(x: origin.x + gutter - 6 - size.width, y: y + (item.rect.height - size.height) / 2),
+                           withAttributes: attributes)
+            }
+        }
+    }
+
+    /// The line the cursor is on, counted from 1.
+    var currentLine: Int {
+        let text = string as NSString
+        let location = min(selectedRange().location, text.length)
+        return text.substring(to: location).components(separatedBy: "\n").count
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dismissCompletion()
+        let point = convert(event.locationInWindow, from: nil)
+        if gutter > 0, point.x < textContainerOrigin.x + gutter - 4, let cell, document?.showDebugger ?? false {
+            let y = point.y - textContainerOrigin.y
+            if let hit = lineRects().first(where: { y >= $0.rect.minY && y < $0.rect.maxY }) {
+                if cell.breakpoints.contains(hit.line) { cell.breakpoints.remove(hit.line) } else { cell.breakpoints.insert(hit.line) }
+                needsDisplay = true
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+}
+
+/// A cell editor inside SwiftUI. It is exactly as tall as its text: the text
+/// view reports the height it needs and SwiftUI gives it that height.
+struct CodeEditor: View {
+    @ObservedObject var cell: CellModel
+    var document: NotebookDocument?
+    var language: String
+    var font: NSFont
+    var lineNumbers: Bool
+    /// Changes when the debugger panel opens or closes, to redraw the gutter.
+    var gutterKey = false
+    @State private var height: CGFloat = 0
+
+    private var estimate: CGFloat {
+        let lines = cell.source.reduce(1) { $1 == "\n" ? $0 + 1 : $0 }
+        return ceil(CGFloat(lines) * (font.pointSize * 1.22 + 2)) + 14
+    }
+
+    var body: some View {
+        CodeEditorRepresentable(cell: cell, document: document, language: language, font: font,
+                                lineNumbers: lineNumbers, gutterKey: gutterKey, height: $height)
+            .frame(height: height > 0 ? height : estimate)
+    }
+}
+
+struct CodeEditorRepresentable: NSViewRepresentable {
+    @ObservedObject var cell: CellModel
+    var document: NotebookDocument?
+    var language: String
+    var font: NSFont
+    var lineNumbers: Bool
+    var gutterKey: Bool
+    @Binding var height: CGFloat
+
+    func makeNSView(context: Context) -> CellTextView {
+        let view = CellTextView.make()
+        view.cell = cell
+        view.document = document
+        view.string = cell.source
+        view.configure(language: language, font: font, lineNumbers: lineNumbers)
+        let model = cell
+        weak var owner = document
+        view.onTextChange = { text in
+            if model.source != text {
+                model.source = text
+                owner?.markDirty()
+            }
+        }
+        view.onFocus = { owner?.editorFocused(model) }
+        let binding = $height
+        view.onHeightChange = { value in
+            if abs(binding.wrappedValue - value) > 0.5 { binding.wrappedValue = value }
+        }
+        cell.textView = view
+        view.scheduleHeightReport()
+        return view
+    }
+
+    func updateNSView(_ view: CellTextView, context: Context) {
+        view.setText(cell.source)
+        view.configure(language: language, font: font, lineNumbers: lineNumbers)
+        view.needsDisplay = true
+        if cell.textView !== view { cell.textView = view }
+        if cell.wantsFocus || cell.pendingSelection != nil {
+            cell.wantsFocus = false
+            Task { @MainActor in
+                guard let window = view.window else { return }
+                if window.firstResponder !== view { window.makeFirstResponder(view) }
+                view.applyPendingSelection()
+            }
+        }
+    }
+}
