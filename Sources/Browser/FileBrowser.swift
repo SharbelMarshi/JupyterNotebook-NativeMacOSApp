@@ -68,10 +68,8 @@ final class FileBrowserModel: ObservableObject {
     func newNotebook(kernel: KernelSpec?) -> URL? {
         var file = NotebookFile()
         if let kernel {
-            file.metadata["kernelspec"] = .object([
-                "name": .string(kernel.name), "display_name": .string(kernel.displayName),
-                "language": .string(kernel.language),
-            ])
+            NotebookDocument.record(kernel: kernel.name, displayName: kernel.displayName,
+                                    language: kernel.language, in: &file.metadata)
         }
         let url = freeName("Untitled", ext: "ipynb")
         do {

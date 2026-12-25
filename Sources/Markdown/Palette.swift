@@ -26,6 +26,7 @@ enum Palette {
 
     static let editorBackground = dynamic(light: hex(0xF6F6F7), dark: hex(0x1F1F22))
     static let panelBackground = dynamic(light: hex(0xF4F4F6), dark: hex(0x26262A))
+    static let warningBackground = dynamic(light: hex(0xFFF8E1), dark: hex(0x38311C))
     static let errorBackground = dynamic(light: hex(0xFDECEC), dark: hex(0x3A1F1F))
     static let currentLine = dynamic(light: hex(0xFFF3BF), dark: hex(0x4A4320))
 

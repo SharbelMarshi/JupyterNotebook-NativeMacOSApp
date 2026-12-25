@@ -17,6 +17,19 @@ struct OutputAreaView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.notebookDocument, document)
+        .environment(\.outputCell, cell)
+    }
+}
+
+private struct OutputCellKey: EnvironmentKey {
+    static let defaultValue: CellModel? = nil
+}
+
+extension EnvironmentValues {
+    /// The cell an output belongs to.
+    var outputCell: CellModel? {
+        get { self[OutputCellKey.self] }
+        set { self[OutputCellKey.self] = newValue }
     }
 }
 
@@ -29,11 +42,14 @@ struct OutputView: View {
         switch output["output_type"]?.stringValue {
         case "stream":
             TextOutputView(text: output["text"]?.joinedText ?? "", fontSize: fontSize,
-                           isError: output["name"]?.stringValue == "stderr")
+                           isWarning: output["name"]?.stringValue == "stderr")
         case "error":
             let lines = (output["traceback"]?.arrayValue ?? []).compactMap { $0.stringValue }
             let fallback = "\(output["ename"]?.stringValue ?? "Error"): \(output["evalue"]?.stringValue ?? "")"
-            TextOutputView(text: lines.isEmpty ? fallback : lines.joined(separator: "\n"), fontSize: fontSize, isError: true)
+            VStack(alignment: .leading, spacing: 6) {
+                TextOutputView(text: lines.isEmpty ? fallback : lines.joined(separator: "\n"), fontSize: fontSize, isError: true)
+                ErrorHelpView(name: output["ename"]?.stringValue ?? "", message: output["evalue"]?.stringValue ?? "")
+            }
         case "display_data", "execute_result":
             MimeBundleView(data: output["data"]?.objectValue ?? [:], metadata: output["metadata"]?.objectValue ?? [:],
                            baseURL: baseURL, fontSize: fontSize)
@@ -48,6 +64,8 @@ struct TextOutputView: View {
     let text: String
     let fontSize: CGFloat
     var isError = false
+    /// Text on stderr: warnings and progress messages. Nothing has failed.
+    var isWarning = false
 
     private static let limit = 300_000
 
@@ -68,8 +86,9 @@ struct TextOutputView: View {
                 content
             }
         }
-        .padding(isError ? 10 : 0)
-        .background(RoundedRectangle(cornerRadius: 8).fill(isError ? Color(nsColor: Palette.errorBackground) : Color.clear))
+        .padding(isError || isWarning ? 10 : 0)
+        .background(RoundedRectangle(cornerRadius: 8).fill(isError ? Color(nsColor: Palette.errorBackground)
+                                                           : isWarning ? Color(nsColor: Palette.warningBackground) : Color.clear))
     }
 }
 

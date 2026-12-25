@@ -146,6 +146,16 @@ struct AppCommands: Commands {
                 }
             }
             Divider()
+            Group {
+                Button("New Environment…") {
+                    if let document { document.offerEnvironment() } else { openWindow(id: "libraries") }
+                }
+                Button("Install Package…") {
+                    if let document { document.pythonSheet = .install([]) } else { openWindow(id: "libraries") }
+                }
+                Button("Manage Libraries…") { openWindow(id: "libraries") }
+                Divider()
+            }
             Button("Show Server Log") { openWindow(id: "server-log") }
             Button("Restart Jupyter Server") { Task { await server.restart() } }
         }

@@ -5,6 +5,15 @@ import SwiftUI
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
+    init() {
+        // Somebody who had chosen a Jupyter of their own keeps it.
+        let defaults = UserDefaults.standard
+        let command = defaults.string(forKey: "jupyterCommand") ?? ""
+        if defaults.object(forKey: "useOwnPython") == nil, !["", "jupyter"].contains(command) {
+            defaults.set(false, forKey: "useOwnPython")
+        }
+    }
+
     enum Appearance: String, CaseIterable, Identifiable {
         case system, light, dark
         var id: String { rawValue }
@@ -24,6 +33,8 @@ final class AppSettings: ObservableObject {
     @AppStorage("autoCloseBrackets") var autoCloseBrackets = true
     @AppStorage("autosaveSeconds") var autosaveSeconds = 120.0
     @AppStorage("portableDirection") var portableDirection = true
+    /// The app's own Python, or the Jupyter that Terminal finds.
+    @AppStorage("useOwnPython") var useOwnPython = true
     @AppStorage("jupyterCommand") var jupyterCommand = "jupyter"
     @AppStorage("serverFlags") var serverFlags = ""
     @AppStorage("lastFolder") var lastFolder = ""

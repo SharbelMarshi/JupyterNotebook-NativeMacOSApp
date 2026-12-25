@@ -21,6 +21,19 @@ final class CellTextView: NSTextView {
     private var inspectPopover: NSPopover?
     private var lastHighlighted: String?
     private var lastStyleKey = ""
+    /// The font of plain text. `font` itself answers with whatever the first character has.
+    private var editorFont: NSFont?
+    /// Markdown takes its final look in the line where it is typed.
+    private var livePreview = false
+    private var cachedSpans: [LiveSpan] = []
+    private var cachedSpansText: String?
+    /// The elements the cursor is in: their Markdown characters are visible.
+    private var revealed: [Int] = []
+    private var revealCheckPending = false
+    private var refitPending = false
+    private var widestFormula: CGFloat = 0
+    private var formulaLimit: CGFloat = 0
+    private let lineSizer = FormulaLineSizer()
     /// Called with the height the text needs, whenever that height changes.
     var onHeightChange: ((CGFloat) -> Void)?
     private var lastReportedHeight: CGFloat = -1
@@ -63,6 +76,7 @@ final class CellTextView: NSTextView {
         view.minSize = NSSize(width: 0, height: 0)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.insertionPointColor = .labelColor
+        layout.delegate = view.lineSizer
         return view
     }
 
@@ -73,7 +87,7 @@ final class CellTextView: NSTextView {
         guard let container = textContainer, let layout = layoutManager else { return 24 }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container).height
-        let lineHeight = layout.defaultLineHeight(for: font ?? NSFont.systemFont(ofSize: 13))
+        let lineHeight = layout.defaultLineHeight(for: editorFont ?? font ?? NSFont.systemFont(ofSize: 13))
         return ceil(max(used, lineHeight) + textContainerInset.height * 2)
     }
 
@@ -96,7 +110,10 @@ final class CellTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         let widthChanged = abs(newSize.width - frame.width) > 0.5
         super.setFrameSize(newSize)
-        if widthChanged { scheduleHeightReport() }
+        if widthChanged {
+            scheduleHeightReport()
+            if widestFormula > 0 { scheduleFormulaRefit() }
+        }
     }
 
     override func didChangeText() {
@@ -136,11 +153,18 @@ final class CellTextView: NSTextView {
         if clamped.length > 0 { showFindIndicator(for: clamped) }
     }
 
-    func configure(language: String, font: NSFont, lineNumbers: Bool) {
-        let key = "\(language)|\(font.pointSize)|\(lineNumbers)|\(gutter)"
+    func configure(language: String, font: NSFont, lineNumbers: Bool, livePreview: Bool = false) {
+        let key = "\(language)|\(font.pointSize)|\(lineNumbers)|\(gutter)|\(livePreview)"
         self.language = language
         self.showsLineNumbers = lineNumbers
-        self.font = font
+        self.livePreview = livePreview
+        // Setting the font gives it to all of the text, so it is only set when it changes:
+        // headings and bold keep theirs.
+        if editorFont != font {
+            editorFont = font
+            self.font = font
+            lastStyleKey = ""
+        }
         if key != lastStyleKey {
             lastStyleKey = key
             highlight(force: true)
@@ -155,7 +179,8 @@ final class CellTextView: NSTextView {
         if !force, text == lastHighlighted { return }
         lastHighlighted = text
         let full = NSRange(location: 0, length: storage.length)
-        let baseFont = font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let baseFont = editorFont ?? font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let live = isLive
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 2
@@ -173,7 +198,7 @@ final class CellTextView: NSTextView {
         storage.beginEditing()
         storage.setAttributes([.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph],
                               range: full)
-        if storage.length < 60_000 {
+        if storage.length < 60_000, !live {
             let tokens = isMarkdown ? Highlighter.markdownTokens(text)
                 : (language == "text" ? [] : Highlighter.tokens(code: text, language: language))
             let bold = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
@@ -200,6 +225,13 @@ final class CellTextView: NSTextView {
             }
         }
         if isMarkdown { applyLineDirections(to: storage, text: text) }
+        if live {
+            applyLivePreview(to: storage, text: text, baseFont: baseFont)
+        } else {
+            revealed = []
+            widestFormula = 0
+            lineSizer.isActive = false
+        }
         storage.endEditing()
         typingAttributes = [.font: baseFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph]
     }
@@ -247,17 +279,253 @@ final class CellTextView: NSTextView {
         }
     }
 
+    // MARK: Live preview of Markdown
+
+    private var isLive: Bool {
+        isMarkdown && livePreview && (textStorage?.length ?? 0) < 60_000
+    }
+
+    private func liveSpans(for text: String) -> [LiveSpan] {
+        if cachedSpansText != text {
+            cachedSpansText = text
+            cachedSpans = LiveScanner.spans(text)
+        }
+        return cachedSpans
+    }
+
+    /// The elements the cursor is in or right next to. Their Markdown
+    /// characters stay visible, so they can be edited.
+    private func revealedSpans(_ spans: [LiveSpan]) -> [Int] {
+        guard window?.firstResponder === self else { return [] }
+        let selection = selectedRange()
+        var result: [Int] = []
+        for (index, span) in spans.enumerated() where !span.markers.isEmpty {
+            if selection.location <= NSMaxRange(span.range), NSMaxRange(selection) >= span.range.location {
+                result.append(index)
+            }
+        }
+        return result
+    }
+
+    /// The width a formula may take before it is drawn smaller.
+    private var formulaSpace: CGFloat {
+        guard let container = textContainer else { return 400 }
+        return max(container.size.width - 2 * container.lineFragmentPadding - 2 * LiveFormula.padding - 2, 60)
+    }
+
+    /// Give Markdown its final look in the line itself: headings large, bold
+    /// bold, formulas drawn. The Markdown characters of an element only show
+    /// while the cursor is in it.
+    private func applyLivePreview(to storage: NSTextStorage, text: String, baseFont: NSFont) {
+        let spans = liveSpans(for: text)
+        revealed = revealedSpans(spans)
+        let shown = Set(revealed)
+        let ns = text as NSString
+        let limit = formulaSpace
+        formulaLimit = limit
+        widestFormula = 0
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let leftToRight = [NSNumber(value: NSWritingDirection.leftToRight.rawValue
+                                        | NSWritingDirectionFormatType.embedding.rawValue)]
+        let headingScale: [CGFloat] = [1.9, 1.55, 1.3, 1.12, 1.0, 0.92]
+        var markers: [(range: NSRange, visible: Bool)] = []
+        var formulas: [(range: NSRange, formula: LiveFormula, display: Bool)] = []
+
+        func set(_ key: NSAttributedString.Key, _ value: Any, _ range: NSRange) {
+            if range.length > 0 { storage.addAttribute(key, value: value, range: range) }
+        }
+
+        for (index, span) in spans.enumerated() where NSMaxRange(span.range) <= storage.length {
+            let visible = shown.contains(index)
+            let content = span.content
+            switch span.kind {
+            case .heading(let level):
+                let size = baseFont.pointSize * headingScale[min(max(level, 1), 6) - 1]
+                set(.font, NSFont.systemFont(ofSize: size, weight: .semibold), span.range)
+            case .strong:
+                addTrait(.boldFontMask, to: storage, in: content)
+            case .emphasis:
+                addTrait(.italicFontMask, to: storage, in: content)
+            case .strongEmphasis:
+                addTrait(.boldFontMask, to: storage, in: content)
+                addTrait(.italicFontMask, to: storage, in: content)
+            case .strike:
+                set(.strikethroughStyle, NSUnderlineStyle.single.rawValue, content)
+            case .code:
+                setMonospaced(storage, in: content, fallback: baseFont)
+                set(.backgroundColor, LiveStyle.codeBackground, content)
+                set(.writingDirection, leftToRight, span.range)
+            case .link:
+                set(.foregroundColor, NSColor.linkColor, content)
+            case .math(let latex, let display):
+                // Formulas stay left to right inside right-to-left text.
+                set(.writingDirection, leftToRight, span.range)
+                let size = (storage.attribute(.font, at: span.range.location, effectiveRange: nil) as? NSFont)?.pointSize
+                    ?? baseFont.pointSize
+                if !visible, span.range.length >= 3,
+                   let formula = LiveFormula.make(latex: latex, display: display, fontSize: size, limit: limit, dark: dark) {
+                    formulas.append((range: span.range, formula: formula, display: display))
+                } else {
+                    // Being edited, or not LaTeX that can be drawn: the source, in its colour.
+                    set(.foregroundColor, Palette.math, span.range)
+                }
+                continue
+            case .quote, .listMarker:
+                set(.foregroundColor, NSColor.secondaryLabelColor, span.range)
+            case .codeBlock:
+                setMonospaced(storage, in: span.range, fallback: baseFont)
+                set(.writingDirection, leftToRight, span.range)
+            case .syntax:
+                set(.foregroundColor, NSColor.tertiaryLabelColor, span.range)
+            }
+            for marker in span.markers {
+                markers.append((range: marker, visible: visible))
+            }
+        }
+
+        // Markers come last, so that nothing styled inside an element brings them back.
+        for marker in markers where NSMaxRange(marker.range) <= storage.length {
+            if marker.visible {
+                set(.foregroundColor, NSColor.tertiaryLabelColor, marker.range)
+            } else {
+                storage.addAttributes(LiveStyle.hidden, range: marker.range)
+            }
+        }
+
+        let centered = NSMutableParagraphStyle()
+        centered.lineSpacing = 2
+        centered.baseWritingDirection = .leftToRight
+        centered.alignment = .center
+        centered.paragraphSpacingBefore = 3
+        centered.paragraphSpacing = 3
+        let collapsed = NSMutableParagraphStyle()
+        collapsed.baseWritingDirection = .leftToRight
+        collapsed.alignment = .center
+
+        for item in formulas {
+            let range = item.range
+            storage.addAttributes(LiveStyle.hidden, range: range)
+            // The source takes no room any more. One of its characters is given
+            // the width of the formula, and the formula is drawn there.
+            var anchor = range.location
+            if item.display, range.length >= 5, ownsItsLines(range, in: ns) {
+                // A formula on lines of its own sits in the middle, on the line of its closing `$$`.
+                anchor = NSMaxRange(range) - 2
+                let block = ns.lineRange(for: range)
+                let lastLine = ns.lineRange(for: NSRange(location: NSMaxRange(range) - 1, length: 0))
+                if lastLine.location > block.location {
+                    storage.addAttribute(.paragraphStyle, value: collapsed,
+                                         range: NSRange(location: block.location, length: lastLine.location - block.location))
+                }
+                storage.addAttribute(.paragraphStyle, value: centered, range: lastLine)
+            }
+            let place = NSRange(location: anchor, length: 1)
+            storage.addAttribute(.kern, value: item.formula.size.width + 2 * LiveFormula.padding, range: place)
+            storage.addAttribute(.liveFormula, value: item.formula, range: place)
+            widestFormula = max(widestFormula, item.formula.naturalWidth)
+        }
+        lineSizer.isActive = !formulas.isEmpty
+    }
+
+    private func addTrait(_ trait: NSFontTraitMask, to storage: NSTextStorage, in range: NSRange) {
+        guard range.length > 0 else { return }
+        var changes: [(font: NSFont, range: NSRange)] = []
+        storage.enumerateAttribute(.font, in: range, options: []) { value, part, _ in
+            guard let font = value as? NSFont else { return }
+            changes.append((font: NSFontManager.shared.convert(font, toHaveTrait: trait), range: part))
+        }
+        for change in changes {
+            storage.addAttribute(.font, value: change.font, range: change.range)
+        }
+    }
+
+    private func setMonospaced(_ storage: NSTextStorage, in range: NSRange, fallback: NSFont) {
+        guard range.length > 0 else { return }
+        let size = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)?.pointSize
+            ?? fallback.pointSize
+        storage.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: size * 0.9, weight: .regular), range: range)
+    }
+
+    /// Whether nothing else is written on the lines of the formula.
+    private func ownsItsLines(_ range: NSRange, in text: NSString) -> Bool {
+        let lines = text.lineRange(for: range)
+        let before = text.substring(with: NSRange(location: lines.location, length: range.location - lines.location))
+        let after = text.substring(with: NSRange(location: NSMaxRange(range), length: NSMaxRange(lines) - NSMaxRange(range)))
+        return before.allSatisfy { $0.isWhitespace } && after.allSatisfy { $0.isWhitespace }
+    }
+
+    /// When the cursor enters or leaves an element, show or hide its Markdown characters.
+    private func scheduleRevealCheck() {
+        guard isMarkdown, livePreview, !revealCheckPending else { return }
+        revealCheckPending = true
+        Task { @MainActor [weak self] in
+            // Nothing moves under the mouse while it is still selecting.
+            while NSEvent.pressedMouseButtons & 1 != 0 {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            guard let self else { return }
+            self.revealCheckPending = false
+            guard self.isLive, !self.hasMarkedText() else { return }
+            if self.revealedSpans(self.liveSpans(for: self.string)) != self.revealed {
+                self.highlight(force: true)
+                self.scheduleHeightReport()
+                self.needsDisplay = true
+            }
+        }
+    }
+
+    /// A formula that was too wide for the cell is drawn again when the width changes.
+    private func scheduleFormulaRefit() {
+        guard !refitPending else { return }
+        refitPending = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.refitPending = false
+            let space = self.formulaSpace
+            guard self.isLive, abs(space - self.formulaLimit) > 0.5,
+                  self.widestFormula > min(space, self.formulaLimit) else { return }
+            self.highlight(force: true)
+            self.scheduleHeightReport()
+            self.needsDisplay = true
+        }
+    }
+
+    /// Draw every formula in the room its hidden source leaves free.
+    private func drawFormulas(in dirtyRect: NSRect) {
+        guard lineSizer.isActive, let layout = layoutManager, let storage = textStorage, storage.length > 0 else { return }
+        let origin = textContainerOrigin
+        storage.enumerateAttribute(.liveFormula, in: NSRange(location: 0, length: storage.length), options: []) { value, range, _ in
+            guard let formula = value as? LiveFormula else { return }
+            let glyph = layout.glyphIndexForCharacter(at: range.location)
+            let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let place = layout.location(forGlyphAt: glyph)
+            let rect = NSRect(x: origin.x + fragment.minX + place.x + LiveFormula.padding,
+                              y: origin.y + fragment.minY + place.y + formula.descent - formula.size.height,
+                              width: formula.size.width, height: formula.size.height)
+            if rect.intersects(dirtyRect) {
+                formula.image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                                   respectFlipped: true, hints: nil)
+            }
+        }
+    }
+
     // MARK: Focus
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { onFocus?() }
+        if accepted {
+            onFocus?()
+            scheduleRevealCheck()
+        }
         return accepted
     }
 
     override func resignFirstResponder() -> Bool {
         dismissCompletion()
-        return super.resignFirstResponder()
+        let resigned = super.resignFirstResponder()
+        // Without the cursor, the whole cell shows its final look.
+        if resigned { scheduleRevealCheck() }
+        return resigned
     }
 
     // MARK: Keys
@@ -635,6 +903,7 @@ final class CellTextView: NSTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        if !stillSelecting { scheduleRevealCheck() }
         guard !ghostMatches.isEmpty else { return }
         // Typing moves the cursor too; look again once the edit is complete.
         Task { @MainActor [weak self] in
@@ -751,6 +1020,7 @@ final class CellTextView: NSTextView {
     override func draw(_ dirtyRect: NSRect) {
         drawGutter()
         super.draw(dirtyRect)
+        drawFormulas(in: dirtyRect)
         drawGhost()
     }
 
@@ -812,6 +1082,8 @@ struct CodeEditor: View {
     var lineNumbers: Bool
     /// Changes when the debugger panel opens or closes, to redraw the gutter.
     var gutterKey = false
+    /// Markdown takes its final look while it is typed.
+    var livePreview = false
     @State private var height: CGFloat = 0
 
     private var estimate: CGFloat {
@@ -821,7 +1093,8 @@ struct CodeEditor: View {
 
     var body: some View {
         CodeEditorRepresentable(cell: cell, document: document, language: language, font: font,
-                                lineNumbers: lineNumbers, gutterKey: gutterKey, height: $height)
+                                lineNumbers: lineNumbers, gutterKey: gutterKey, livePreview: livePreview,
+                                height: $height)
             .frame(height: height > 0 ? height : estimate)
     }
 }
@@ -833,6 +1106,7 @@ struct CodeEditorRepresentable: NSViewRepresentable {
     var font: NSFont
     var lineNumbers: Bool
     var gutterKey: Bool
+    var livePreview: Bool
     @Binding var height: CGFloat
 
     func makeNSView(context: Context) -> CellTextView {
@@ -840,7 +1114,7 @@ struct CodeEditorRepresentable: NSViewRepresentable {
         view.cell = cell
         view.document = document
         view.string = cell.source
-        view.configure(language: language, font: font, lineNumbers: lineNumbers)
+        view.configure(language: language, font: font, lineNumbers: lineNumbers, livePreview: livePreview)
         let model = cell
         weak var owner = document
         view.onTextChange = { text in
@@ -861,7 +1135,7 @@ struct CodeEditorRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: CellTextView, context: Context) {
         view.setText(cell.source)
-        view.configure(language: language, font: font, lineNumbers: lineNumbers)
+        view.configure(language: language, font: font, lineNumbers: lineNumbers, livePreview: livePreview)
         view.needsDisplay = true
         if cell.textView !== view { cell.textView = view }
         if cell.wantsFocus || cell.pendingSelection != nil {

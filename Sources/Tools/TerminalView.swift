@@ -37,6 +37,12 @@ struct TerminalScreen: NSViewRepresentable {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         let quoted = "'" + folder.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         view.startProcess(executable: "/bin/zsh", args: ["-c", "cd \(quoted) && exec \(shell) -l"])
+        if AppSettings.shared.useOwnPython, AppPython.isReady(AppPython.defaultEnvironment) {
+            // `python` and `pip` typed here mean the app's Python, whatever the
+            // login files of the shell put first.
+            let activate = shell.hasSuffix("fish") ? "activate.fish" : "activate"
+            view.send(txt: " source '\(AppPython.defaultEnvironment.path)/bin/\(activate)'; clear\n")
+        }
         return view
     }
 

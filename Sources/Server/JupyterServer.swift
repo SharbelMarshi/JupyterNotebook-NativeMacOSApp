@@ -25,16 +25,13 @@ final class JupyterServer: ObservableObject {
         case starting
         case running
         case failed(String)
-        /// No Jupyter was found on this Mac; the app offers to install its own.
+        /// The app has no Python yet and offers to install its own.
         case needsInstall
         case installing
     }
 
     @Published private(set) var state: State = .stopped
     @Published private(set) var log = ""
-    /// What the installer printed, and why it stopped when it failed.
-    @Published private(set) var installLog = ""
-    @Published private(set) var installError: String?
     @Published private(set) var kernelSpecs: [KernelSpec] = []
     @Published private(set) var defaultKernel = "python3"
 
@@ -51,6 +48,7 @@ final class JupyterServer: ObservableObject {
     /// Wait until the server answers; start it when it is not running.
     func ensureRunning() async throws {
         if state == .running { return }
+        if state == .installing { throw ServerError(message: "Python is still being set up.") }
         if let task = startTask {
             try await task.value
             return
@@ -67,21 +65,20 @@ final class JupyterServer: ObservableObject {
         token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
 
         let settings = AppSettings.shared
+        let own = settings.useOwnPython
         let typed = settings.jupyterCommand.trimmingCharacters(in: .whitespaces)
         var command = typed.isEmpty ? "jupyter" : typed
-        // Jupyter from the user's own Python first; then the copy the app installed for itself.
-        if await runShell("command -v \(command) >/dev/null 2>&1") != 0 {
-            let own = JupyterServer.ownEnvironment.appendingPathComponent("bin/jupyter").path
-            if typed.isEmpty, FileManager.default.isExecutableFile(atPath: own) {
-                command = "'\(own)'"
-            } else if typed.isEmpty {
+        if own {
+            // The app's own Python; nothing from Terminal is involved.
+            guard AppPython.isReady(AppPython.defaultEnvironment) else {
                 state = .needsInstall
-                throw ServerError(message: "Jupyter is not installed yet.")
-            } else {
-                let hint = "`\(typed)` was not found. Check the Jupyter command in Settings ▸ Jupyter."
-                state = .failed(hint)
-                throw ServerError(message: hint)
+                throw ServerError(message: "Python is not set up yet.")
             }
+            command = "'\(AppPython.defaultEnvironment.path)/bin/jupyter'"
+        } else if await runShell("command -v \(command) >/dev/null 2>&1") != 0 {
+            let hint = "`\(command)` was not found in Terminal's Python. Choose the app's own Python in Settings ▸ Python, or correct the command there."
+            state = .failed(hint)
+            throw ServerError(message: hint)
         }
         let arguments = [
             "--no-browser", "--port=\(port)", "--ServerApp.port_retries=0",
@@ -89,8 +86,9 @@ final class JupyterServer: ObservableObject {
             "--ServerApp.root_dir=/", "--ContentsManager.allow_hidden=True",
             "--ServerApp.open_browser=False",
         ].joined(separator: " ") + " " + settings.serverFlags
-        // A login shell, so that conda, pyenv and Homebrew are on the path
-        // exactly as they are in Terminal. The script also stops servers left
+        // The app's own Python gets a plain shell, so that a conda set up in
+        // .zshrc cannot get in between. Terminal's Python gets a login shell,
+        // which finds what Terminal finds. The script also stops servers left
         // behind by an earlier run of the app that was killed, and stops this
         // server as soon as the app is gone.
         let appPID = ProcessInfo.processInfo.processIdentifier
@@ -108,12 +106,17 @@ final class JupyterServer: ObservableObject {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-l", "-i", "-c", script]
+        process.arguments = own ? ["-f", "-c", script] : ["-l", "-i", "-c", script]
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        var environment = ProcessInfo.processInfo.environment
-        environment["PYTHONUNBUFFERED"] = "1"
-        environment["TERM"] = "dumb"
-        process.environment = environment
+        if own {
+            process.environment = AppPython.processEnvironment()
+        } else {
+            var environment = ProcessInfo.processInfo.environment
+            environment["PYTHONUNBUFFERED"] = "1"
+            environment["TERM"] = "dumb"
+            environment["JUPYTER_PATH"] = AppPython.share.path
+            process.environment = environment
+        }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -146,7 +149,8 @@ final class JupyterServer: ObservableObject {
         let deadline = Date().addingTimeInterval(90)
         while Date() < deadline {
             if self.process == nil {
-                let hint = "Jupyter did not start. Check that `\(command) --version` works in Terminal, then see Server ▸ Show Server Log."
+                let hint = own ? "Jupyter did not start. Kernel ▸ Show Server Log says why."
+                    : "Jupyter did not start. Check that `\(command) --version` works in Terminal, then see Kernel ▸ Show Server Log."
                 state = .failed(hint)
                 throw ServerError(message: hint)
             }
@@ -164,90 +168,33 @@ final class JupyterServer: ObservableObject {
 
     // MARK: Installing Jupyter
 
-    /// The Python environment the app keeps for itself when the Mac has no Jupyter.
-    /// The path has no spaces, which keeps every Python tool happy.
-    static var ownEnvironment: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/JupyterNotebook/python", isDirectory: true)
-    }
-
     /// Run a line in the user's login shell and wait for it. Returns the exit code.
-    @discardableResult
-    private func runShell(_ script: String, output: ((String) -> Void)? = nil) async -> Int32 {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            process.arguments = ["-l", "-i", "-c", script]
-            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-            var environment = ProcessInfo.processInfo.environment
-            environment["TERM"] = "dumb"
-            environment["PYTHONUNBUFFERED"] = "1"
-            environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-            process.environment = environment
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
-            pipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let output else { return }
-                let text = String(decoding: data, as: UTF8.self)
-                Task { @MainActor in output(text) }
-            }
-            process.terminationHandler = { finished in
-                pipe.fileHandleForReading.readabilityHandler = nil
-                continuation.resume(returning: finished.terminationStatus)
-            }
-            do {
-                try process.run()
-            } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
-                continuation.resume(returning: -1)
-            }
-        }
+    private func runShell(_ script: String) async -> Int32 {
+        var environment = ProcessInfo.processInfo.environment
+        environment["TERM"] = "dumb"
+        return await CommandRun().run("/bin/zsh", ["-l", "-i", "-c", script], environment: environment).code
     }
 
-    /// Install Jupyter and the Python kernel into the app's own folder
-    /// (`pip install notebook ipykernel` in a virtual environment), then start the server.
-    func installJupyter() async {
+    /// Install Python, Jupyter and the kernel into the app's own folder, then
+    /// start the server and give every open notebook its kernel.
+    func installJupyter(libraries: [String]) async {
         guard state != .installing else { return }
         stop()
         state = .installing
-        installError = nil
-        installLog = ""
-        let folder = JupyterServer.ownEnvironment
-        try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let env = folder.path
-        let script = """
-        PY="$(command -v python3)"
-        if [ -z "$PY" ] || ! "$PY" -c 'import venv, ensurepip' >/dev/null 2>&1; then echo JUPYTER_NATIVE_NO_PYTHON; exit 3; fi
-        echo "Python: $("$PY" --version 2>&1) ($PY)"
-        echo "Creating the environment in \(env)"
-        "$PY" -m venv '\(env)' || exit 4
-        '\(env)/bin/python' -m pip install --upgrade pip || exit 5
-        echo "pip install notebook ipykernel ipywidgets"
-        '\(env)/bin/python' -m pip install notebook ipykernel ipywidgets || exit 6
-        '\(env)/bin/jupyter' --version || exit 7
-        echo JUPYTER_NATIVE_INSTALLED
-        """
-        let code = await runShell(script) { [weak self] text in
-            guard let self else { return }
-            self.installLog += ANSIParser.strip(text)
-            if self.installLog.count > 60_000 { self.installLog = String(self.installLog.suffix(40_000)) }
+        AppSettings.shared.useOwnPython = true
+        let done = await PythonManager.shared.setUpDefault(libraries: libraries)
+        appendLog("--- Setting up Python ---\n" + PythonManager.shared.log + "\n")
+        state = done ? .stopped : .needsInstall
+        if done { await startAndReconnect() }
+    }
+
+    /// Start the server; notebooks that are open get a new kernel, because the
+    /// old ones stopped with the old server.
+    private func startAndReconnect() async {
+        guard (try? await ensureRunning()) != nil else { return }
+        for document in NotebookDocument.open.allObjects where document.didAutoStart {
+            await document.startKernel()
         }
-        appendLog("--- Installing Jupyter ---\n" + installLog + "\n")
-        if code == 0, installLog.contains("JUPYTER_NATIVE_INSTALLED") {
-            state = .stopped
-            try? await ensureRunning()
-            return
-        }
-        if installLog.contains("JUPYTER_NATIVE_NO_PYTHON") {
-            installError = "Python 3 was not found on this Mac. Install it from python.org (or accept the developer tools window if macOS opened one), then press Install again."
-        } else if code == 5 || code == 6 {
-            installError = "pip could not download the packages. Check the internet connection and press Install again."
-        } else {
-            installError = "The installation stopped (step \(code)). The lines above say why."
-        }
-        state = .needsInstall
     }
 
     func stop() {
@@ -262,7 +209,7 @@ final class JupyterServer: ObservableObject {
     func restart() async {
         stop()
         try? await Task.sleep(nanoseconds: 500_000_000)
-        try? await ensureRunning()
+        await startAndReconnect()
     }
 
     private func appendLog(_ text: String) {

@@ -18,6 +18,11 @@ struct JupyterNotebookApp: App {
         }
         .defaultSize(width: 720, height: 420)
 
+        Window("Libraries", id: "libraries") {
+            LibraryManagerView()
+        }
+        .defaultSize(width: 760, height: 520)
+
         Settings {
             SettingsView().environmentObject(settings)
         }
@@ -109,10 +114,16 @@ struct RootView: View {
                 .background(Color.yellow.opacity(0.12))
                 Divider()
             }
-            if server.state == .needsInstall || server.state == .installing {
-                InstallJupyterView(server: server)
-            } else {
+            // The setup screen covers the window and does not replace what it
+            // shows, so edits in an open notebook stay.
+            ZStack {
+                let covered = server.state == .needsInstall || server.state == .installing
                 content
+                    .opacity(covered ? 0 : 1)
+                    .disabled(covered)
+                if covered {
+                    SetUpPythonView(server: server)
+                }
             }
         }
         .onAppear {
@@ -161,71 +172,5 @@ struct ServerLogView: View {
         .toolbar {
             Button("Restart Server") { Task { await server.restart() } }
         }
-    }
-}
-
-
-/// Shown instead of the window's content when the Mac has no Jupyter: the app
-/// installs Jupyter and the Python kernel itself, so nobody has to open Terminal.
-struct InstallJupyterView: View {
-    @ObservedObject var server: JupyterServer
-
-    private var installing: Bool { server.state == .installing }
-
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "shippingbox").font(.system(size: 40, weight: .light)).foregroundStyle(.secondary)
-            Text(installing ? "Installing Jupyter…" : "Jupyter is not installed yet").font(.title2.weight(.semibold))
-            Text("Notebooks run on Jupyter and a Python kernel. The app can install both for you (`pip install notebook ipykernel`) into its own folder, so nothing else on your Mac changes.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 460)
-                .fixedSize(horizontal: false, vertical: true)
-            if let error = server.installError, !installing {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: 460)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if installing || !server.installLog.isEmpty {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(server.installLog.isEmpty ? "Starting…" : server.installLog)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .id("end")
-                    }
-                    .frame(maxWidth: 520)
-                    .frame(height: 150)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
-                    .onChange(of: server.installLog) { _ in proxy.scrollTo("end", anchor: .bottom) }
-                }
-            }
-            if installing {
-                ProgressView().controlSize(.small)
-                Text("This takes a minute or two.").font(.caption).foregroundStyle(.secondary)
-            } else {
-                HStack(spacing: 10) {
-                    Button("Try Again") { Task { await server.restart() } }
-                    Button(server.installError == nil ? "Install Jupyter" : "Install Again") {
-                        Task { await server.installJupyter() }
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-                .controlSize(.large)
-                Text("Already have Jupyter somewhere else? Put its full path in Settings ▸ Jupyter and press Try Again.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-            }
-        }
-        .padding(30)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
     }
 }

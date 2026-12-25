@@ -20,6 +20,9 @@ final class KernelSession: ObservableObject {
     private var socket: URLSessionWebSocketTask?
     private var replyHandlers: [String: (JupyterMessage) -> Void] = [:]
     private var closed = false
+    /// Set while a restart which the user asked for is under way.
+    private var restartRequested = false
+    private var probe: Task<Void, Never>?
 
     /// Called for every message on the iopub channel.
     var onIOPub: ((JupyterMessage) -> Void)?
@@ -27,6 +30,10 @@ final class KernelSession: ObservableObject {
     var onInputRequest: ((JupyterMessage) -> Void)?
     /// Called for replies nobody is waiting for, such as a late execute reply.
     var onReply: ((JupyterMessage) -> Void)?
+    /// Called when the kernel stopped on its own, for example because a
+    /// library crashed Python. `restarted` is false when Jupyter gave up on
+    /// starting a new one.
+    var onKernelLost: ((_ restarted: Bool) -> Void)?
 
     init(kernelName: String) {
         self.kernelName = kernelName
@@ -100,11 +107,28 @@ final class KernelSession: ObservableObject {
         case "iopub":
             if message.type == "status", let state = message.content["execution_state"]?.stringValue {
                 switch state {
-                case "idle": status = .idle
-                case "busy": status = .busy
-                case "starting": status = .starting
-                case "restarting": status = .restarting
-                case "dead": status = .dead
+                case "idle":
+                    status = .idle
+                    restartRequested = false
+                case "busy":
+                    status = .busy
+                    restartRequested = false
+                case "starting":
+                    status = .starting
+                case "restarting":
+                    // Jupyter says this when the kernel process is gone and it
+                    // starts a new one. Whatever was running is lost.
+                    status = .restarting
+                    if !restartRequested {
+                        replyHandlers.removeAll()
+                        onKernelLost?(true)
+                        awaitNewKernel()
+                    }
+                case "dead":
+                    status = .dead
+                    probe?.cancel()
+                    replyHandlers.removeAll()
+                    onKernelLost?(false)
                 default: break
                 }
             }
@@ -116,6 +140,20 @@ final class KernelSession: ObservableObject {
                 handler(message)
             } else {
                 onReply?(message)
+            }
+        }
+    }
+
+    /// A kernel which Jupyter started again says nothing until it is asked, so
+    /// ask it for its details until it answers; the answer sets the status.
+    private func awaitNewKernel() {
+        probe?.cancel()
+        probe = Task { [weak self] in
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled, !self.closed else { return }
+                guard self.status == .restarting || self.status == .starting else { return }
+                self.send(JupyterMessage.kernelInfo(session: self.clientSession))
             }
         }
     }
@@ -161,6 +199,8 @@ final class KernelSession: ObservableObject {
 
     func restart() async {
         status = .restarting
+        restartRequested = true
+        probe?.cancel()
         replyHandlers.removeAll()
         _ = try? await server.request("POST", "/api/kernels/\(kernelID)/restart")
         connect()
@@ -170,6 +210,7 @@ final class KernelSession: ObservableObject {
     /// Stop the kernel and forget the session.
     func shutdown() async {
         closed = true
+        probe?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         if !sessionID.isEmpty { _ = try? await server.request("DELETE", "/api/sessions/\(sessionID)") }
@@ -179,6 +220,7 @@ final class KernelSession: ObservableObject {
     /// Close the connection but leave the kernel running.
     func disconnect() {
         closed = true
+        probe?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
     }

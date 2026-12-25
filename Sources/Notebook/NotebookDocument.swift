@@ -32,6 +32,14 @@ final class NotebookDocument: ObservableObject {
     @Published var findMatches: [FindMatch] = []
     @Published var findIndex = 0
     @Published var loadError: String?
+    /// The sheet for making an environment or installing libraries.
+    @Published var pythonSheet: PythonSheet?
+    /// The library being installed under an error.
+    @Published private(set) var inlineInstall: InlineInstall?
+    enum SaveProgress { case idle, saving, saved }
+    /// What the save button shows after the user saved.
+    @Published private(set) var saveProgress = SaveProgress.idle
+    private var saveFeedback: Task<Void, Never>?
 
     private(set) var metadata: [String: JSONValue] = [:]
     private var nbformatMinor = 5
@@ -109,7 +117,19 @@ final class NotebookDocument: ObservableObject {
             let data = file.serialized(portableDirection: AppSettings.shared.portableDirection)
             try data.write(to: url, options: .atomic)
             isDirty = false
-            if checkpoint { try? writeCheckpoint(data) }
+            if checkpoint {
+                try? writeCheckpoint(data)
+                saveFeedback?.cancel()
+                saveProgress = .saving
+                saveFeedback = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.saveProgress = .saved
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.saveProgress = .idle
+                }
+            }
             return true
         } catch {
             errorMessage = "The notebook could not be saved: \(error.localizedDescription)"
@@ -414,36 +434,157 @@ final class NotebookDocument: ObservableObject {
 
     func startKernel(named name: String? = nil) async {
         if let old = kernel {
-            await old.shutdown()
             kernel = nil
+            forgetRunning()
+            await old.shutdown()
         }
         kernelMessage = "Starting…"
         let server = JupyterServer.shared
         do {
             try await server.ensureRunning()
-            var chosen = name ?? metadata["kernelspec"]?["name"]?.stringValue ?? server.defaultKernel
+            var chosen = name ?? metadata[NotebookDocument.environmentKey]?["environment"]?.stringValue
+                ?? metadata["kernelspec"]?["name"]?.stringValue ?? server.defaultKernel
             if !server.kernelSpecs.isEmpty, !server.kernelSpecs.contains(where: { $0.name == chosen }) {
                 chosen = server.defaultKernel
             }
             let session = KernelSession(kernelName: chosen)
             session.onIOPub = { [weak self] message in self?.handleIOPub(message) }
             session.onInputRequest = { [weak self] message in self?.handleInputRequest(message) }
+            session.onKernelLost = { [weak self] restarted in self?.kernelLost(restarted: restarted) }
             try await session.start(notebook: url)
             kernel = session
             kernelMessage = session.displayName
-            let spec: JSONValue = .object([
-                "name": .string(session.kernelName),
-                "display_name": .string(session.displayName),
-                "language": .string(session.language),
-            ])
-            if metadata["kernelspec"] != spec {
-                metadata["kernelspec"] = spec
-                if name != nil { markDirty() }
-            }
+            let before = metadata
+            NotebookDocument.record(kernel: session.kernelName, displayName: session.displayName,
+                                    language: session.language, in: &metadata)
+            if metadata != before, name != nil { markDirty() }
         } catch {
             kernelMessage = "No Kernel"
-            errorMessage = error.localizedDescription
+            // While Python is not set up, the window says so already.
+            if server.state != .needsInstall, server.state != .installing { errorMessage = error.localizedDescription }
         }
+    }
+
+    static let environmentKey = "jupyter_notebook_mac"
+
+    /// Writes the kernel into the metadata of a notebook. An environment of
+    /// this app exists on this Mac only, so the notebook names the standard
+    /// Python kernel, which every other Jupyter has, and remembers the
+    /// environment in a key of its own.
+    static func record(kernel name: String, displayName: String, language: String, in metadata: inout [String: JSONValue]) {
+        let local = name.hasPrefix(AppPython.kernelPrefix)
+        metadata["kernelspec"] = .object([
+            "name": .string(local ? "python3" : name),
+            "display_name": .string(local ? "Python 3 (ipykernel)" : displayName),
+            "language": .string(language),
+        ])
+        metadata[environmentKey] = local ? .object(["environment": .string(name)]) : nil
+    }
+
+    /// Whatever ran in the old kernel is over.
+    private func forgetRunning() {
+        for cell in cells where cell.runState != .idle || cell.inputRequest != nil {
+            cell.runState = .idle
+            cell.inputRequest = nil
+            cell.debugLine = nil
+        }
+        executing.removeAll()
+        answered.removeAll()
+        drained.removeAll()
+        debugger.reset()
+        forgetWidgets()
+    }
+
+    // MARK: Libraries
+
+    enum PythonSheet: Identifiable {
+        case newEnvironment(name: String, libraries: [String])
+        case install([String])
+
+        var id: String {
+            switch self {
+            case .newEnvironment: return "environment"
+            case .install: return "install"
+            }
+        }
+    }
+
+    /// Offer a new environment with the libraries this notebook imports.
+    func offerEnvironment() {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let local = Set(files.map { ($0 as NSString).deletingPathExtension })
+        let sources = cells.filter { $0.kind == .code }.map(\.source)
+        pythonSheet = .newEnvironment(name: title, libraries: PythonPackages.required(by: sources, local: local))
+    }
+
+    struct InlineInstall {
+        var cellID: String
+        /// Something went wrong before pip could start.
+        var problem: String?
+        var isOver = false
+    }
+
+    /// Installs what a cell could not import, then runs the cell again.
+    func installMissing(_ package: String, for cell: CellModel) {
+        let manager = PythonManager.shared
+        guard !manager.isWorking else { return }
+        manager.clearMessages()
+        inlineInstall = InlineInstall(cellID: cell.id)
+        Task {
+            do {
+                if kernel == nil { await startKernel() }
+                let python = try await kernelPython()
+                guard await manager.install([package], python: python) else {
+                    inlineInstall?.isOver = true
+                    return
+                }
+                inlineInstall = nil
+                // A failed import can leave an empty shell of the module
+                // behind, which would hide the one that is there now.
+                if let kernel {
+                    let code = """
+                    def _clean():
+                        import sys, importlib
+                        importlib.invalidate_caches()
+                        for top in {m.split('.')[0] for m in list(sys.modules)}:
+                            module = sys.modules.get(top)
+                            if type(getattr(module, '__loader__', None)).__name__ in ('NamespaceLoader', '_NamespaceLoader'):
+                                for m in [m for m in list(sys.modules) if m == top or m.startswith(top + '.')]:
+                                    del sys.modules[m]
+                    _clean()
+                    del _clean
+                    """
+                    _ = await kernel.ask(JupyterMessage.make(type: "execute_request", content: [
+                        "code": .string(code), "silent": .bool(true), "store_history": .bool(false),
+                        "user_expressions": .object([:]), "allow_stdin": .bool(false), "stop_on_error": .bool(false),
+                    ], session: kernel.clientSession))
+                }
+                if cells.contains(where: { $0.id == cell.id }) { run(cell) }
+            } catch {
+                inlineInstall?.problem = error.localizedDescription
+                inlineInstall?.isOver = true
+            }
+        }
+    }
+
+    /// The Python the kernel of this notebook runs in. Libraries go there and
+    /// nowhere else.
+    func kernelPython() async throws -> String {
+        if let known = PythonManager.shared.environment(forKernel: kernel?.kernelName) { return known.python }
+        guard let kernel else { throw ServerError(message: "Start the kernel first: libraries are installed into the Python it runs in.") }
+        guard language.lowercased() == "python" else { throw ServerError(message: "This notebook does not use Python.") }
+        let question = JupyterMessage.make(type: "execute_request", content: [
+            "code": .string(""), "silent": .bool(true), "store_history": .bool(false),
+            "user_expressions": .object(["python": .string("__import__('sys').executable")]),
+            "allow_stdin": .bool(false), "stop_on_error": .bool(false),
+        ], session: kernel.clientSession)
+        let reply = await kernel.ask(question)
+        let text = reply?.content["user_expressions"]?["python"]?["data"]?["text/plain"]?.stringValue ?? ""
+        let path = text.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        guard path.hasPrefix("/") else {
+            throw ServerError(message: "The kernel did not answer. Wait until the running cell is done, or interrupt it.")
+        }
+        return path
     }
 
     func interruptKernel() {
@@ -457,16 +598,43 @@ final class NotebookDocument: ObservableObject {
                 if runAll { self.runAll() }
                 return
             }
-            for cell in cells where cell.runState != .idle { cell.runState = .idle }
-            executing.removeAll()
-            answered.removeAll()
-            drained.removeAll()
-            debugger.reset()
-            forgetWidgets()
+            forgetRunning()
             await kernel.restart()
             if clearOutputs { self.clearOutputs(all: true) }
             if runAll { self.runAll() }
         }
+    }
+
+    /// The kernel process stopped without being asked to. Python had no
+    /// chance to report anything, so say it here; otherwise the cell would
+    /// look as if it were still running.
+    private func kernelLost(restarted: Bool) {
+        let waiting = cells.filter { $0.runState != .idle }
+        let culprit = waiting.first(where: { $0.runState == .running }) ?? waiting.first
+        forgetRunning()
+
+        let outcome = restarted
+            ? "Jupyter started a new kernel, so variables and imports are gone; run the earlier cells again."
+            : "Jupyter could not start it again. Use Kernel ▸ Restart to try once more."
+        guard let culprit else {
+            errorMessage = "The kernel stopped unexpectedly. " + outcome
+            return
+        }
+        let lines = [
+            "The kernel died while this cell was running.",
+            outcome,
+            "",
+            "Python itself crashed, so there is no traceback. The usual reason is two libraries that do not",
+            "fit together. A clean environment with only the libraries of this notebook often solves it.",
+        ]
+        culprit.outputs.append(.object([
+            "output_type": .string("error"),
+            "ename": .string("KernelDied"),
+            "evalue": .string("The kernel died while this cell was running."),
+            "traceback": .array(lines.map { JSONValue.string($0) }),
+        ]))
+        scrollTarget = culprit.id
+        markDirty()
     }
 
     func shutdownKernel() {
@@ -501,6 +669,7 @@ final class NotebookDocument: ObservableObject {
             break
         case .code:
             guard !cell.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if inlineInstall?.cellID == cell.id, inlineInstall?.isOver == true { inlineInstall = nil }
             cell.outputs = []
             cell.executionCount = nil
             cell.inputRequest = nil

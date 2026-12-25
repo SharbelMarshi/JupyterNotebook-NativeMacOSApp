@@ -99,31 +99,19 @@ struct CellView: View {
                     document.enterEditMode()
                 })
         } else {
-            VStack(alignment: .leading, spacing: 0) {
-                CodeEditor(cell: cell, document: document,
-                           language: cell.kind == .markdown ? "markdown" : (cell.kind == .raw ? "text" : document.language),
-                           font: cell.kind == .markdown
-                               ? NSFont.systemFont(ofSize: CGFloat(settings.textFontSize))
-                               : settings.codeFont,
-                           lineNumbers: settings.showLineNumbers, gutterKey: document.showDebugger)
-                if cell.kind == .markdown, settings.livePreview,
-                   !cell.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // What the cell will look like, redrawn as you type.
-                    Divider()
-                    MarkdownView(cell.source, context: MarkdownContext(fontSize: CGFloat(settings.textFontSize),
-                                                                       baseURL: document.directory,
-                                                                       attachments: cell.attachments))
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor))
-                }
-            }
-            .background(Color(nsColor: Palette.editorBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(isEditing ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.08),
-                              lineWidth: isEditing ? 1.5 : 1))
+            // A Markdown cell takes its final look in the editor itself, as it is typed.
+            CodeEditor(cell: cell, document: document,
+                       language: cell.kind == .markdown ? "markdown" : (cell.kind == .raw ? "text" : document.language),
+                       font: cell.kind == .markdown
+                           ? NSFont.systemFont(ofSize: CGFloat(settings.textFontSize))
+                           : settings.codeFont,
+                       lineNumbers: settings.showLineNumbers, gutterKey: document.showDebugger,
+                       livePreview: settings.livePreview)
+                .background(Color(nsColor: Palette.editorBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(isEditing ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.08),
+                                  lineWidth: isEditing ? 1.5 : 1))
         }
     }
 

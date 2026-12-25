@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         TabView {
@@ -23,7 +24,10 @@ struct SettingsView: View {
                     Text("Suggest completions while typing")
                     Text("The suggestion appears in grey on the same line. Tab accepts it, ⌥] and ⌥[ show other names, Esc hides it.")
                 }
-                Toggle("Show a live preview under Markdown cells while editing", isOn: $settings.livePreview)
+                Toggle(isOn: $settings.livePreview) {
+                    Text("Show Markdown formatted while typing")
+                    Text("Headings, bold, links and formulas take their final look in the line itself. The Markdown characters come back while the cursor is on them.")
+                }
                 Toggle("Use the full width of the window", isOn: $settings.wideLayout)
             }
             .formStyle(.grouped)
@@ -55,16 +59,30 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section {
-                    TextField("Jupyter command", text: $settings.jupyterCommand)
+                    Picker("Python", selection: $settings.useOwnPython) {
+                        Text("The app's own").tag(true)
+                        Text("The one Terminal finds").tag(false)
+                    }
+                    if !settings.useOwnPython {
+                        TextField("Jupyter command", text: $settings.jupyterCommand)
+                    }
                     TextField("Extra server flags", text: $settings.serverFlags)
+                    HStack {
+                        Button("Libraries…") { openWindow(id: "libraries") }
+                        Spacer()
+                        Button("Restart Server") { Task { await JupyterServer.shared.restart() } }
+                    }
                 } footer: {
-                    Text("The app starts `jupyter server` in a login shell, so the Python that Terminal finds is the one that runs your code. Give a full path here to use another one, for example /opt/homebrew/bin/jupyter. Restart the server from the Kernel menu after a change. When no Jupyter is found, the app offers to install its own.")
+                    Text(settings.useOwnPython
+                         ? "Kernels run in a separate Python in ~/Library/JupyterNotebook. Anaconda and other Python installations on this Mac are not used."
+                         : "The app starts `jupyter server` in a login shell, so kernels run in the Python that Terminal finds, for example Anaconda. Give a full path to use another one, such as /opt/homebrew/bin/jupyter.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)
-            .tabItem { Label("Jupyter", systemImage: "server.rack") }
+            .tabItem { Label("Python", systemImage: "server.rack") }
         }
         .frame(width: 540, height: 420)
+        .onChange(of: settings.useOwnPython) { _ in Task { await JupyterServer.shared.restart() } }
     }
 }

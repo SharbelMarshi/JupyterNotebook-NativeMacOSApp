@@ -81,6 +81,14 @@ struct NotebookView: View {
         } message: {
             Text(document.errorMessage ?? "")
         }
+        .sheet(item: $document.pythonSheet) { sheet in
+            switch sheet {
+            case .newEnvironment(let name, let libraries):
+                NewEnvironmentSheet(document: document, name: name, libraries: libraries)
+            case .install(let libraries):
+                InstallPackageSheet(document: document, libraries: libraries)
+            }
+        }
         .alert("Rename Notebook", isPresented: $renaming) {
             TextField("Name", text: $newName)
             Button("Rename") { document.rename(to: newName) }
@@ -100,18 +108,10 @@ struct NotebookView: View {
                     ForEach(document.cells) { cell in
                         CellView(cell: cell, document: document).id(cell.id)
                     }
-                    Button {
-                        document.insertCell(kind: .code, at: document.cells.count)
-                    } label: {
-                        Label("Add Cell", systemImage: "plus")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(Color.secondary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
+                    HStack(spacing: 10) {
+                        addCellButton("Add Code Cell", kind: .code)
+                        addCellButton("Add Markdown Cell", kind: .markdown)
                     }
-                    .buttonStyle(.plain)
                     .padding(.leading, 69)
                     .padding(.trailing, 34)
                     .padding(.top, 10)
@@ -130,11 +130,31 @@ struct NotebookView: View {
         }
     }
 
+    /// A button under the last cell which adds a cell of one kind at the end,
+    /// with the cursor in it.
+    private func addCellButton(_ title: String, kind: CellKind) -> some View {
+        Button {
+            document.insertCell(kind: kind, at: document.cells.count)
+            document.enterEditMode()
+        } label: {
+            Label(title, systemImage: "plus")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.secondary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
+        }
+        .buttonStyle(.plain)
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
-            Button { document.save() } label: { Label("Save", systemImage: "square.and.arrow.down") }
+            Button { document.save() } label: { SaveIcon(progress: document.saveProgress) }
                 .help("Save (⌘S)")
+                .accessibilityLabel("Save")
         }
         ToolbarItemGroup(placement: .principal) {
             Button { document.insertCell(below: true) } label: { Label("Add Cell", systemImage: "plus") }
@@ -152,14 +172,6 @@ struct NotebookView: View {
                 Label("Restart and Run All", systemImage: "forward.fill")
             }
             .help("Restart the kernel and run all cells")
-            Picker("Cell Type", selection: Binding(get: { document.activeCell?.kind ?? .code },
-                                                   set: { document.setKind($0) })) {
-                Text("Code").tag(CellKind.code)
-                Text("Markdown").tag(CellKind.markdown)
-                Text("Raw").tag(CellKind.raw)
-            }
-            .pickerStyle(.menu)
-            .help("Type of the selected cell")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { document.showFind.toggle() } label: { Label("Find", systemImage: "magnifyingglass") }
@@ -178,6 +190,76 @@ extension Notification.Name {
     static let openURLRequest = Notification.Name("JupyterNotebook.open")
 }
 
+/// The save button: a disk, a turning circle while saving, then a check mark.
+struct SaveIcon: View {
+    let progress: NotebookDocument.SaveProgress
+
+    var body: some View {
+        ZStack {
+            switch progress {
+            case .idle:
+                DiskShape()
+                    .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+                    .frame(width: 15, height: 15)
+                    .transition(.opacity)
+            case .saving:
+                TurningCircle().frame(width: 14, height: 14).transition(.opacity)
+            case .saved:
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+            }
+        }
+        .frame(width: 20, height: 20)
+        .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.18), value: progress)
+    }
+}
+
+private struct TurningCircle: View {
+    @State private var turning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.72)
+            .stroke(style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            .rotationEffect(.degrees(turning ? 360 : 0))
+            .animation(.linear(duration: 0.7).repeatForever(autoreverses: false), value: turning)
+            .onAppear { turning = true }
+    }
+}
+
+/// A floppy disk, which SF Symbols does not have.
+private struct DiskShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = rect.width / 15
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * s, y: rect.minY + y * s) }
+        var path = Path()
+        // The body, with the corner at the top right cut off.
+        path.move(to: point(3, 0.7))
+        path.addLine(to: point(10.4, 0.7))
+        path.addLine(to: point(14.3, 4.6))
+        path.addLine(to: point(14.3, 12))
+        path.addQuadCurve(to: point(12, 14.3), control: point(14.3, 14.3))
+        path.addLine(to: point(3, 14.3))
+        path.addQuadCurve(to: point(0.7, 12), control: point(0.7, 14.3))
+        path.addLine(to: point(0.7, 3))
+        path.addQuadCurve(to: point(3, 0.7), control: point(0.7, 0.7))
+        path.closeSubpath()
+        // The shutter and the label.
+        path.move(to: point(4.2, 0.7))
+        path.addLine(to: point(4.2, 4.4))
+        path.addLine(to: point(9.4, 4.4))
+        path.addLine(to: point(9.4, 0.7))
+        path.move(to: point(3.7, 14.3))
+        path.addLine(to: point(3.7, 8.6))
+        path.addLine(to: point(11.3, 8.6))
+        path.addLine(to: point(11.3, 14.3))
+        return path
+    }
+}
+
 /// The name and the state of the kernel, with a menu to change it.
 struct KernelMenu: View {
     @ObservedObject var document: NotebookDocument
@@ -190,6 +272,9 @@ struct KernelMenu: View {
                     Button(spec.displayName) { Task { await document.startKernel(named: spec.name) } }
                 }
             }
+            Divider()
+            Button("New Environment…") { document.offerEnvironment() }
+            Button("Install Package…") { document.pythonSheet = .install([]) }
             Divider()
             Button("Interrupt Kernel") { document.interruptKernel() }
             Button("Restart Kernel") { document.restartKernel() }
