@@ -22,8 +22,9 @@ struct SettingsView: View {
                 Toggle("Close brackets automatically", isOn: $settings.autoCloseBrackets)
                 Toggle(isOn: $settings.autoComplete) {
                     Text("Suggest completions while typing")
-                    Text("The suggestion appears in grey on the same line. Tab accepts it, ⌥] and ⌥[ show other names, Esc hides it.")
+                    Text("The suggestion appears in grey on the same line. Tab accepts it, ⌘→ accepts one word, ⌥] and ⌥[ show others, Esc hides it.")
                 }
+                Toggle("Show the arguments of a function while typing them", isOn: $settings.functionHints)
                 Toggle(isOn: $settings.livePreview) {
                     Text("Show Markdown formatted while typing")
                     Text("Headings, bold, links and formulas take their final look in the line itself. The Markdown characters come back while the cursor is on them.")

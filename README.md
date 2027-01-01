@@ -12,7 +12,9 @@ Kernels run in a Python that belongs to the app, separate from Anaconda, Homebre
 - Markdown rendered natively: LaTeX math, tables, task lists, footnotes, reference links and HTML written inside Markdown cells
 - Live preview in Markdown cells: formatting and formulas take their final look in the line itself while typing
 - Right-to-left text. Every paragraph follows the direction of its own text, formulas stay left to right inside a Hebrew or Arabic sentence, and notebooks are saved so that they are still right to left when opened in JupyterLab, Jupyter Notebook or VS Code
-- Code completion from the kernel, shown inline, and documentation lookup with Shift+Tab
+- Inline code completion that reads the whole notebook: names, arguments, usual values and complete lines, also before a cell has run; documentation lookup with Shift+Tab
+- Column names, dictionary keys and file names in completion, and a line with the arguments of a function while they are typed
+- Errors and warnings explained in plain words, with the failing line and a one-click fix for common ones; the full traceback stays available
 - Debugger with breakpoints, stepping, call stack and variables
 - Find and replace, and an outline of the headings
 - Library manager: install, update and remove Python libraries, and create a clean environment for a notebook from its imports
@@ -56,6 +58,7 @@ The build is signed for local use and is not notarized. When the disk image has 
 | Cmd+Return | Run the cell |
 | Option+Return | Run the cell and insert a new one below |
 | Tab | Accept the inline suggestion |
+| Cmd+Right | Accept one word of the suggestion |
 | Option+] / Option+[ | Next / previous suggestion |
 | Shift+Tab | Show documentation for the name at the cursor |
 | Cmd+\ | Toggle a breakpoint on the current line |

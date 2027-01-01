@@ -18,6 +18,10 @@ final class CellTextView: NSTextView {
     private var completionStart = 0
     private var completionToken = 0
     private var completionTimer: Timer?
+    /// The suggestions for the current place, before and after the kernel answered.
+    private var localResult: CompletionEngine.Result?
+    private var isDeleting = false
+    private lazy var hint = SignatureHintPanel(view: self)
     private var inspectPopover: NSPopover?
     private var lastHighlighted: String?
     private var lastStyleKey = ""
@@ -122,6 +126,7 @@ final class CellTextView: NSTextView {
         highlight()
         scheduleHeightReport()
         scheduleAutomaticCompletion()
+        if isPython { hint.update() }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -522,6 +527,7 @@ final class CellTextView: NSTextView {
 
     override func resignFirstResponder() -> Bool {
         dismissCompletion()
+        hint.hide()
         let resigned = super.resignFirstResponder()
         // Without the cursor, the whole cell shows its final look.
         if resigned { scheduleRevealCheck() }
@@ -562,7 +568,8 @@ final class CellTextView: NSTextView {
         if ghostSuffix != nil {
             switch event.keyCode {
             case 48 where plain: acceptGhost(); return
-            case 53: dismissCompletion(); return
+            case 53: dismissCompletion(); hint.dismiss(); return
+            case 124 where command && !shift && !option && !control: acceptGhostWord(); return
             case 30 where option && !command && !control: cycleGhost(1); return
             case 33 where option && !command && !control: cycleGhost(-1); return
             default: break
@@ -578,6 +585,7 @@ final class CellTextView: NSTextView {
             }
             if plain { insertNewlineKeepingIndent(); return }
         case 53:
+            if hint.isVisible { hint.dismiss(); return }
             if let document {
                 document.enterCommandMode()
                 return
@@ -592,7 +600,7 @@ final class CellTextView: NSTextView {
                 shiftLines(indent: true)
                 return
             }
-            if document?.kernel != nil, isCode, selection.location > 0 {
+            if document != nil, isCode, selection.location > 0 {
                 let before = text.character(at: selection.location - 1)
                 let scalar = Unicode.Scalar(before)
                 if let scalar, CharacterSet.alphanumerics.contains(scalar) || before == 46 || before == 95 {
@@ -640,6 +648,7 @@ final class CellTextView: NSTextView {
         if let close = pairs[typed], next.isEmpty || next == "\n" || next == " " || next == ")" || next == "]" || next == "}" {
             super.insertText(typed + close, replacementRange: replacementRange)
             setSelectedRange(NSRange(location: location + 1, length: 0))
+            scheduleAutomaticCompletion()
             return
         }
         if [")", "]", "}"].contains(typed), next == typed {
@@ -728,10 +737,10 @@ final class CellTextView: NSTextView {
         }
     }
 
-    // MARK: Completion and help from the kernel
+    // MARK: Completion and help
 
     /// Kernels count the cursor in Unicode characters, text views in UTF-16 units.
-    private func scalarOffset(utf16 location: Int) -> Int {
+    func scalarOffset(utf16 location: Int) -> Int {
         (string as NSString).substring(to: min(location, (string as NSString).length)).unicodeScalars.count
     }
 
@@ -766,21 +775,34 @@ final class CellTextView: NSTextView {
         return rest.allSatisfy { " \t\n\r)]}:,\"'".contains($0) }
     }
 
-    /// While typing a name, ask the kernel for a suggestion after a short pause.
+    var isPython: Bool { isCode && language.lowercased().contains("python") }
+
+    /// The code of the other cells, which completion reads for names.
+    var otherCode: [String] {
+        (document?.cells ?? []).filter { $0.kind == .code && $0 !== cell }.map(\.source)
+    }
+
+    /// Suggest something for the place of the cursor: at once what the app
+    /// knows by itself, a moment later also what the kernel and the code
+    /// analysis know.
     private func scheduleAutomaticCompletion() {
         completionTimer?.invalidate()
-        guard AppSettings.shared.autoComplete, isCode, document?.kernel != nil, window?.firstResponder === self else {
-            clearGhost()
-            return
-        }
+        completionToken += 1
+        let deleting = isDeleting
+        isDeleting = false
         let text = string as NSString
         let selection = selectedRange()
-        guard selection.length == 0, selection.location > 0, selection.location <= text.length,
+        guard AppSettings.shared.autoComplete, isCode, document != nil, window?.firstResponder === self, !deleting,
+              !hasMarkedText(), selection.length == 0, selection.location > 0, selection.location <= text.length,
               lineAllowsGhost(at: selection.location) else {
             clearGhost()
             return
         }
-        // The name being typed: letters, digits, _ and dots before the cursor.
+        localResult = isPython ? CompletionEngine.suggest(code: string, cursor: selection.location, others: otherCode,
+                                                          data: document?.dataHints ?? CompletionEngine.DataHints()) : nil
+        if let result = localResult { show(result) } else { clearGhost() }
+
+        // Names from outside: after a dot, or once two letters are typed.
         var start = selection.location
         while start > 0 {
             let unit = text.character(at: start - 1)
@@ -792,30 +814,31 @@ final class CellTextView: NSTextView {
         let word = text.substring(with: NSRange(location: start, length: selection.location - start))
         let afterDot = word.hasSuffix(".") && word.count > 1
         let lastPart = word.split(separator: ".", omittingEmptySubsequences: false).last ?? ""
-        let startsWithDigit = word.first.map { $0.isNumber } ?? true
-        guard !startsWithDigit, afterDot || lastPart.count >= 2 else {
-            clearGhost()
-            return
-        }
-        // Typing on along the suggestion keeps it on screen instead of blinking.
-        if ghostIndex < ghostMatches.count, completionStart <= selection.location {
-            let typed = text.substring(with: NSRange(location: completionStart, length: selection.location - completionStart))
-            let current = ghostMatches[ghostIndex]
-            let fitting = ghostMatches.filter { $0.count > typed.count && $0.hasPrefix(typed) }
-            if let index = fitting.firstIndex(of: current) {
-                ghostMatches = fitting
-                ghostIndex = index
-                ghostLocation = selection.location
-                needsDisplay = true
-            } else {
-                clearGhost()
-            }
-        } else {
-            clearGhost()
-        }
-        completionTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: false) { [weak self] _ in
+        guard word.first?.isNumber == false, afterDot || lastPart.count >= 2 else { return }
+        // A column or a file inside quotes is found already.
+        if localResult != nil, start > 0, [34, 39, 47].contains(text.character(at: start - 1)) { return }
+        completionTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.requestCompletion(asked: false) }
         }
+    }
+
+    /// Put a list of suggestions behind the cursor; the one on screen stays when it is still in the list.
+    private func show(_ result: CompletionEngine.Result) {
+        let location = selectedRange().location
+        let current = completionStart == result.start && ghostIndex < ghostMatches.count ? ghostMatches[ghostIndex] : nil
+        // Keep it only while remote answers come in, or when typing goes along it.
+        let typed = (string as NSString).substring(with: NSRange(location: result.start, length: location - result.start))
+        ghostMatches = result.items
+        ghostIndex = current.flatMap { $0.hasPrefix(typed) ? result.items.firstIndex(of: $0) : nil } ?? 0
+        completionStart = result.start
+        ghostLocation = location
+        needsDisplay = true
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        isDeleting = true
+        super.deleteBackward(sender)
+        isDeleting = false
     }
 
     private func clearGhost() {
@@ -833,65 +856,97 @@ final class CellTextView: NSTextView {
         clearGhost()
     }
 
+    /// Ask the kernel, when it is free, and the code analysis.
     private func requestCompletion(asked: Bool) {
-        guard let kernel = document?.kernel else { return }
+        guard let document else { return }
         let location = selectedRange().location
         completionToken += 1
         let token = completionToken
-        let message = JupyterMessage.complete(code: string, cursor: scalarOffset(utf16: location),
-                                              session: kernel.clientSession)
-        kernel.send(message) { [weak self] reply in
-            guard let self, token == self.completionToken, self.window?.firstResponder === self,
-                  self.selectedRange().location == location, self.selectedRange().length == 0 else { return }
-            let matches = (reply.content["matches"]?.arrayValue ?? []).compactMap { $0.stringValue }
-            guard !matches.isEmpty, let start = reply.content["cursor_start"]?.intValue else {
-                self.clearGhost()
-                return
+        if let kernel = document.kernel, kernel.status == .idle {
+            let message = JupyterMessage.complete(code: string, cursor: scalarOffset(utf16: location),
+                                                  session: kernel.clientSession)
+            kernel.send(message) { [weak self] reply in
+                guard let self, let start = reply.content["cursor_start"]?.intValue else { return }
+                let names = (reply.content["matches"]?.arrayValue ?? []).compactMap { $0.stringValue }
+                self.received(names, start: min(self.utf16Offset(scalars: start), location), certain: true,
+                              asked: asked, token: token, location: location)
             }
-            let from = min(self.utf16Offset(scalars: start), location)
-            let typed = (self.string as NSString).substring(with: NSRange(location: from, length: location - from))
-            if asked, matches.count == 1 {
-                self.replaceTyped(from: from, with: matches[0])
-                return
-            }
-            // Names that continue what is typed; the exact spelling first.
-            var candidates = matches.filter { $0.count > typed.count && $0.hasPrefix(typed) }
-            if candidates.isEmpty {
-                candidates = matches.filter { $0.count > typed.count && $0.lowercased().hasPrefix(typed.lowercased()) }
-            }
-            guard !candidates.isEmpty else {
-                self.clearGhost()
-                return
-            }
-            guard self.lineAllowsGhost(at: location) else {
-                // In the middle of a line there is no room for a suggestion: Tab completes as far as the names agree.
-                self.clearGhost()
-                if asked {
-                    let common = candidates.dropFirst().reduce(candidates[0]) { $0.commonPrefix(with: $1) }
-                    if common.count > typed.count { self.replaceTyped(from: from, with: common) }
-                }
-                return
-            }
-            let current = self.ghostIndex < self.ghostMatches.count ? self.ghostMatches[self.ghostIndex] : nil
-            self.completionStart = from
-            self.ghostMatches = Array(candidates.prefix(300))
-            self.ghostIndex = current.flatMap { self.ghostMatches.firstIndex(of: $0) } ?? 0
-            self.ghostLocation = location
-            self.needsDisplay = true
         }
+        guard isPython else { return }
+        let index = cell.flatMap { document.index(of: $0.id) } ?? document.cells.count
+        let before = document.cells[..<index].filter { $0.kind == .code }.map(\.source)
+        let head = (string as NSString).substring(to: location).components(separatedBy: "\n")
+        let code = string
+        Task { [weak self] in
+            guard let python = await document.analysisPython() else { return }
+            guard let self, token == self.completionToken else { return }
+            CodeAnalyzer.shared.complete(python: python, before: before, code: code, line: head.count,
+                                         column: head.last?.unicodeScalars.count ?? 0,
+                                         path: document.directory.appendingPathComponent("cell.py").path) { [weak self] answer in
+                self?.received(answer.names, start: location - answer.length, certain: false,
+                               asked: asked, token: token, location: location)
+            }
+        }
+    }
+
+    private func received(_ names: [String], start: Int, certain: Bool, asked: Bool, token: Int, location: Int) {
+        guard token == completionToken, window?.firstResponder === self, !names.isEmpty, start >= 0, start <= location,
+              selectedRange().location == location, selectedRange().length == 0 else { return }
+        if asked, names.count == 1 {
+            replaceTyped(from: start, with: names[0])
+            return
+        }
+        guard lineAllowsGhost(at: location) else {
+            // In the middle of a line there is no room for a suggestion: Tab completes as far as the names agree.
+            clearGhost()
+            let typed = (string as NSString).substring(with: NSRange(location: start, length: location - start))
+            let candidates = names.filter { $0.count > typed.count && $0.hasPrefix(typed) }
+            if asked, let first = candidates.first {
+                let common = candidates.dropFirst().reduce(first) { $0.commonPrefix(with: $1) }
+                if common.count > typed.count { replaceTyped(from: start, with: common) }
+            }
+            return
+        }
+        // Both answers are merged behind what the app found itself.
+        localResult = CompletionEngine.merge(localResult, names: names, start: start, code: string, cursor: location,
+                                             others: otherCode, certain: certain)
+        if let result = localResult { show(result) } else { clearGhost() }
     }
 
     private func replaceTyped(from start: Int, with choice: String) {
         let location = selectedRange().location
         dismissCompletion()
         insertText(choice, replacementRange: NSRange(location: min(start, location), length: location - min(start, location)))
-        // Inserting text asks for suggestions again; the accepted word needs none.
+        // Inserting text asks for suggestions again; the accepted word needs none,
+        // but `loss='` goes on with its value and `np.` with a name.
+        if let last = choice.last, "='.(/".contains(last), !choice.hasSuffix("''"), !isClosedString(choice) { return }
         dismissCompletion()
+    }
+
+    private func isClosedString(_ text: String) -> Bool {
+        text.last == "'" && text.filter { $0 == "'" }.count % 2 == 0
     }
 
     private func acceptGhost() {
         guard ghostSuffix != nil else { return }
         replaceTyped(from: completionStart, with: ghostMatches[ghostIndex])
+    }
+
+    /// Take only the next word of the suggestion; the rest stays on offer.
+    private func acceptGhostWord() {
+        guard let suffix = ghostSuffix else { return }
+        let lead = suffix.prefix { !($0.isLetter || $0.isNumber || $0 == "_") }
+        let word = suffix.dropFirst(lead.count).prefix { $0.isLetter || $0.isNumber || $0 == "_" }
+        let part = String(lead) + String(word)
+        let matches = ghostMatches
+        let index = ghostIndex
+        let start = completionStart
+        insertText(part, replacementRange: selectedRange())
+        if part.count < suffix.count {
+            show(CompletionEngine.Result(start: start, items: [matches[index]] + matches.filter { $0 != matches[index] },
+                                         isAttribute: false, nameStart: start))
+            ghostIndex = 0
+        }
     }
 
     /// Show the next or the previous name the kernel offered.
@@ -903,7 +958,10 @@ final class CellTextView: NSTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
-        if !stillSelecting { scheduleRevealCheck() }
+        if !stillSelecting {
+            scheduleRevealCheck()
+            if isPython { hint.update() }
+        }
         guard !ghostMatches.isEmpty else { return }
         // Typing moves the cursor too; look again once the edit is complete.
         Task { @MainActor [weak self] in

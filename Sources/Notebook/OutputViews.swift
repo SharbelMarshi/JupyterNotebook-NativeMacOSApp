@@ -41,13 +41,17 @@ struct OutputView: View {
     var body: some View {
         switch output["output_type"]?.stringValue {
         case "stream":
-            TextOutputView(text: output["text"]?.joinedText ?? "", fontSize: fontSize,
-                           isWarning: output["name"]?.stringValue == "stderr")
+            if output["name"]?.stringValue == "stderr" {
+                StderrView(text: output["text"]?.joinedText ?? "", fontSize: fontSize)
+            } else {
+                TextOutputView(text: output["text"]?.joinedText ?? "", fontSize: fontSize)
+            }
         case "error":
             let lines = (output["traceback"]?.arrayValue ?? []).compactMap { $0.stringValue }
             let fallback = "\(output["ename"]?.stringValue ?? "Error"): \(output["evalue"]?.stringValue ?? "")"
             VStack(alignment: .leading, spacing: 6) {
-                TextOutputView(text: lines.isEmpty ? fallback : lines.joined(separator: "\n"), fontSize: fontSize, isError: true)
+                ErrorCard(name: output["ename"]?.stringValue ?? "Error", message: output["evalue"]?.stringValue ?? "",
+                          traceback: lines.isEmpty ? fallback : lines.joined(separator: "\n"), fontSize: fontSize)
                 ErrorHelpView(name: output["ename"]?.stringValue ?? "", message: output["evalue"]?.stringValue ?? "")
             }
         case "display_data", "execute_result":
@@ -64,8 +68,8 @@ struct TextOutputView: View {
     let text: String
     let fontSize: CGFloat
     var isError = false
-    /// Text on stderr: warnings and progress messages. Nothing has failed.
-    var isWarning = false
+    /// Text on stderr that is no warning: progress bars, messages of libraries.
+    var isQuiet = false
 
     private static let limit = 300_000
 
@@ -86,9 +90,9 @@ struct TextOutputView: View {
                 content
             }
         }
-        .padding(isError || isWarning ? 10 : 0)
+        .padding(isError || isQuiet ? 10 : 0)
         .background(RoundedRectangle(cornerRadius: 8).fill(isError ? Color(nsColor: Palette.errorBackground)
-                                                           : isWarning ? Color(nsColor: Palette.warningBackground) : Color.clear))
+                                                           : isQuiet ? Color(nsColor: Palette.panelBackground) : Color.clear))
     }
 }
 

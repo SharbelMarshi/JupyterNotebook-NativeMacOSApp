@@ -40,6 +40,10 @@ final class NotebookDocument: ObservableObject {
     /// What the save button shows after the user saved.
     @Published private(set) var saveProgress = SaveProgress.idle
     private var saveFeedback: Task<Void, Never>?
+    private var analysis: (kernel: String, python: String)?
+    /// The columns of tables and the keys of dictionaries the kernel holds.
+    private(set) var kernelColumns: [String: [String]] = [:]
+    private var headers: [String: (changed: Date, names: [String])] = [:]
 
     private(set) var metadata: [String: JSONValue] = [:]
     private var nbformatMinor = 5
@@ -483,6 +487,7 @@ final class NotebookDocument: ObservableObject {
 
     /// Whatever ran in the old kernel is over.
     private func forgetRunning() {
+        kernelColumns = [:]
         for cell in cells where cell.runState != .idle || cell.inputRequest != nil {
             cell.runState = .idle
             cell.inputRequest = nil
@@ -585,6 +590,126 @@ final class NotebookDocument: ObservableObject {
             throw ServerError(message: "The kernel did not answer. Wait until the running cell is done, or interrupt it.")
         }
         return path
+    }
+
+    /// The Python that reads the code for completion, looked up once per kernel.
+    func analysisPython() async -> String? {
+        guard let kernel else {
+            return AppPython.isReady(AppPython.defaultEnvironment) && AppSettings.shared.useOwnPython
+                ? AppPython.defaultEnvironment.appendingPathComponent("bin/python").path : nil
+        }
+        if let known = analysis, known.kernel == kernel.kernelID { return known.python }
+        guard let python = try? await kernelPython() else { return nil }
+        analysis = (kernel: kernel.kernelID, python: python)
+        return python
+    }
+
+    // MARK: The user's data, for completion and error notes
+
+    /// Asks the kernel, once the cells are done, for the names in its tables and dictionaries.
+    private func refreshColumns() {
+        guard let kernel, language.lowercased() == "python" else { return }
+        let code = "(lambda g: __import__('base64').b64encode(__import__('json').dumps({k: [c for c in list(v)[:300] if isinstance(c, str)] "
+            + "for k, v in g if not k.startswith('_') and (type(v) is dict or type(v).__name__ == 'DataFrame')}).encode()).decode())"
+            + "(list(globals().items()))"
+        let question = JupyterMessage.make(type: "execute_request", content: [
+            "code": .string(""), "silent": .bool(true), "store_history": .bool(false),
+            "user_expressions": .object(["columns": .string(code)]),
+            "allow_stdin": .bool(false), "stop_on_error": .bool(false),
+        ], session: kernel.clientSession)
+        kernel.send(question) { [weak self, weak kernel] reply in
+            guard let self, self.kernel === kernel,
+                  let text = reply.content["user_expressions"]?["columns"]?["data"]?["text/plain"]?.stringValue,
+                  let data = Data(base64Encoded: text.trimmingCharacters(in: CharacterSet(charactersIn: "'"))),
+                  let found = (try? JSONParser.parse(data))?.objectValue else { return }
+            self.kernelColumns = found.mapValues { ($0.arrayValue ?? []).compactMap { $0.stringValue } }
+        }
+    }
+
+    var dataHints: CompletionEngine.DataHints {
+        CompletionEngine.DataHints(columns: kernelColumns, header: { [weak self] path in
+            MainActor.assumeIsolated { self?.header(of: path) ?? [] }
+        }, files: { [weak self] folder in
+            MainActor.assumeIsolated { self?.files(in: folder) ?? [] }
+        })
+    }
+
+    private func resolve(_ path: String) -> URL {
+        path.hasPrefix("~") || path.hasPrefix("/") ? URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            : directory.appendingPathComponent(path)
+    }
+
+    /// The first line of a data file, so its columns are known before anything has run.
+    private func header(of path: String) -> [String] {
+        guard !path.contains("://") else { return [] }
+        let file = resolve(path)
+        guard let changed = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date else { return [] }
+        if let known = headers[file.path], known.changed == changed { return known.names }
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: 65_536)) ?? Data()
+        let line = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\u{FEFF}", with: "")
+            .split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? ""
+        let mark: Character = [",", ";", "\t"].max { a, b in line.filter { $0 == a }.count < line.filter { $0 == b }.count } ?? ","
+        var names = [""]
+        var quoted = false
+        for c in line {
+            if c == "\"" { quoted.toggle() } else if c == mark, !quoted { names.append("") } else { names[names.count - 1].append(c) }
+        }
+        names = names.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // A first line of numbers is data, not names.
+        if names.allSatisfy({ Double($0) != nil }) { names = [] }
+        headers[file.path] = (changed: changed, names: names)
+        return names
+    }
+
+    /// Files first, then folders; hidden ones are left out.
+    private func files(in folder: String) -> [String] {
+        let place = folder.isEmpty ? directory : resolve(folder)
+        let found = (try? FileManager.default.contentsOfDirectory(at: place, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                  options: .skipsHiddenFiles)) ?? []
+        let entries = found.prefix(2000).map { url -> (name: String, folder: Bool) in
+            (url.lastPathComponent, (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
+        }
+        return entries.filter { !$0.folder }.map(\.name).sorted() + entries.filter(\.folder).map { $0.name + "/" }.sorted()
+    }
+
+    func errorContext(for cell: CellModel) -> ErrorNote.Context {
+        ErrorNote.Context(source: cell.source, others: cells.filter { $0.kind == .code && $0 !== cell }.map(\.source),
+                          files: files(in: "").filter { !$0.hasSuffix("/") }, columns: kernelColumns)
+    }
+
+    /// Selects the line an error points at.
+    func reveal(line: Int, in cell: CellModel) {
+        activate(cell.id)
+        cell.sourceCollapsed = false
+        let lines = cell.source.components(separatedBy: "\n")
+        guard line >= 1, line <= lines.count else { return }
+        let start = lines[..<(line - 1)].reduce(0) { $0 + $1.utf16.count + 1 }
+        let indent = lines[line - 1].prefix { $0 == " " }.count
+        cell.pendingSelection = NSRange(location: start + indent, length: lines[line - 1].utf16.count - indent)
+        if let view = cell.textView, view.window != nil {
+            view.applyPendingSelection()
+        } else {
+            cell.objectWillChange.send()
+        }
+        mode = .edit
+        scrollTarget = cell.id
+    }
+
+    /// Changes the text of a cell in a way that can be undone while its editor is open.
+    func replaceSource(of cell: CellModel, with text: String) {
+        if let view = cell.textView, view.window != nil {
+            let all = NSRange(location: 0, length: (view.string as NSString).length)
+            if view.shouldChangeText(in: all, replacementString: text) {
+                view.replaceCharacters(in: all, with: text)
+                view.didChangeText()
+            }
+        }
+        if cell.source != text {
+            cell.source = text
+            markDirty()
+        }
     }
 
     func interruptKernel() {
@@ -742,7 +867,10 @@ final class NotebookDocument: ObservableObject {
             cell.executionCount = count
         }
         cell.debugLine = nil
-        if executing.keys.allSatisfy({ answered.contains($0) }) { debugger.executionFinished() }
+        if executing.keys.allSatisfy({ answered.contains($0) }) {
+            debugger.executionFinished()
+            refreshColumns()
+        }
         for payload in reply.content["payload"]?.arrayValue ?? [] {
             switch payload["source"]?.stringValue {
             case "page":

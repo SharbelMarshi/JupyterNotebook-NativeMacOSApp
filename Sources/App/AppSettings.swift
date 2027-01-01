@@ -41,6 +41,7 @@ final class AppSettings: ObservableObject {
     @AppStorage("wideLayout") var wideLayout = false
     @AppStorage("livePreview") var livePreview = true
     @AppStorage("autoComplete") var autoComplete = true
+    @AppStorage("functionHints") var functionHints = true
     @AppStorage("keepKernelsAlive") var keepKernelsAlive = false
 
     var appearance: Appearance {
